@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { CloudUpload, Eye, Pencil, Plus, RotateCcw, Share2, Trash2 } from 'lucide-react'
+import { Pencil, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -10,8 +10,10 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { NumberInput } from '@/components/ui/number-input'
+import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import {
   ResizableHandle,
   ResizablePanel,
@@ -21,24 +23,29 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { MediaSelector } from '@/components/widgets/mediaSelector/MediaSelector'
-import type { MediaTab } from '@/components/widgets/mediaSelector/MediaSelector'
 import { useT } from '@/lib/i18n'
 import { mediaContentToViewUrl } from '@/lib/media-url'
 import { getSegmentTrackPresentation } from '@/lib/multitrack-segment-style'
 import { computeSlotItems } from '@/lib/timeline-utils'
 import {
   applyCombinedTaskTexts,
+  formatJointTaskLabel,
   formatMultiTrackDurationTimecode,
   frameToSeconds,
   getSelectedTaskUserPrompt,
   getSelectedTaskUserPromptPatch,
   getMultiTrackTaskType,
+  isContextOverlapContinuityMode,
+  isJointTask,
+  MULTITRACK_CONTEXT_OVERLAP_OPTIONS,
   MULTITRACK_CONTINUITY_MODES,
+  type getContextWindowTasks,
   MULTITRACK_DEFAULT_CONTINUITY_MODE,
   MULTITRACK_DEFAULT_FRAME_RATE,
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
   MULTITRACK_REF_IMAGE_SIZES,
   MULTITRACK_TASK_MODES,
+  normalizeContextOverlapFrames,
   parseMultiTrackDurationTimecode,
   segmentDuration,
 } from '@/lib/multitrack-utils'
@@ -47,7 +54,11 @@ import {
   createTaskImage,
   activeTaskImages,
   canEnableSharedTaskImage,
+  imageSelectorTab,
+  imageSelectorValue,
   MAX_TASK_IMAGES,
+  replaceSharedTaskImage,
+  selectedImageSource,
   sharedTaskImageUpdates,
   splitSelectedTaskMedia,
   taskImageIdentity,
@@ -56,6 +67,11 @@ import {
   taskImagesFromContent,
   uploadTaskImageFile,
 } from '@/lib/task-image-utils'
+import {
+  appendTaskMods, canShareTaskMod, MAX_TASK_MODS, replaceTaskMod, sharedTaskModUpdates,
+  taskModName, taskModPreviewUrl, taskMods,
+  type TaskModUpdate,
+} from '@/lib/task-mod-utils'
 import { invalidateMediaListCache } from '@/stores/media-list-store'
 import type {
   MultiTrack,
@@ -63,12 +79,16 @@ import type {
   MultiTrackRefImageSize,
   MultiTrackSegment,
   MultiTrackSegmentContent,
-  MultiTrackSourceType,
   MultiTrackTaskImage,
+  MultiTrackTaskMod,
   MultiTrackTaskMode,
   MultiTrackUserPromptVariant,
 } from '@/types/multitrack'
 import { PanoramaImagePreview } from '@/components/widgets/panorama/PanoramaImagePreview'
+import { TaskRefModCard } from './TaskRefModCard'
+import { TaskReferenceControls } from './TaskReferenceControls'
+import { TaskReferenceIndex } from './TaskReferenceIndex'
+import { TaskReferenceActions, type TaskReferencePicker } from './TaskReferenceActions'
 import { PromptContentEditor, type PromptReferenceResource } from './PromptContentEditor'
 
 type PromptTab = 'user' | 'system'
@@ -95,6 +115,8 @@ interface TrackSegmentContentUpdate {
 
 interface TaskSegmentEditorProps {
   segment: MultiTrackSegment
+  windowTasks?: ReturnType<typeof getContextWindowTasks>
+  windowSelectionUpdates?: TrackSegmentContentUpdate[]
   node?: unknown
   app?: unknown
   trackSegments?: MultiTrackSegment[]
@@ -143,30 +165,6 @@ function moveImage(images: MultiTrackTaskImage[], sourceId: string, targetId: st
 
 function imageDisplayName(image: MultiTrackTaskImage): string {
   return image.file_name ?? image.file_path ?? image.local_path ?? image.url ?? image.slot_name ?? image.id
-}
-
-function imageSelectorValue(image: MultiTrackTaskImage | undefined): string {
-  if (!image) return ''
-  if (image.slot_name) return `__slot__:${image.slot_name}`
-  return image.file_path ?? image.local_path ?? image.url ?? ''
-}
-
-function imageSelectorTab(image: MultiTrackTaskImage | undefined): MediaTab {
-  if (image?.source_type === 'output') return 'outputs'
-  if (image?.source_type === 'local') return 'local'
-  if (image?.source_type === 'url') return 'url'
-  if (image?.source_type === 'slot') return 'slot'
-  return 'inputs'
-}
-
-function selectedImageSource(
-  filePath: string,
-  source?: 'input' | 'output' | 'local',
-): MultiTrackSourceType {
-  if (source) return source
-  if (filePath.startsWith('__slot__:')) return 'slot'
-  if (filePath.startsWith('http://') || filePath.startsWith('https://')) return 'url'
-  return 'input'
 }
 
 function hasVideoInRange(segment: MultiTrackSegment, videoSegments: MultiTrackSegment[]): boolean {
@@ -222,6 +220,8 @@ async function loadSystemPromptOptions(): Promise<SystemPromptOption[]> {
 
 export function TaskSegmentEditor({
   segment,
+  windowTasks = [],
+  windowSelectionUpdates,
   node,
   app,
   trackSegments,
@@ -242,6 +242,7 @@ export function TaskSegmentEditor({
   const draggedImageIdRef = useRef<string | null>(null)
   const [promptTab, setPromptTab] = useState<PromptTab>('user')
   const [editMode, setEditMode] = useState<EditMode>('individual')
+  const [selectorType, setSelectorType] = useState<TaskReferencePicker>('image')
   const [mediaSelectorOpen, setMediaSelectorOpen] = useState(false)
   const [reselectImageId, setReselectImageId] = useState<string | null>(null)
   const [isImageDragOver, setIsImageDragOver] = useState(false)
@@ -253,6 +254,8 @@ export function TaskSegmentEditor({
   const formattedDuration = formatMultiTrackDurationTimecode(duration, frameRate)
   const [durationInput, setDurationInput] = useState(formattedDuration)
   const images = taskImages(segment)
+  const mods = taskMods(segment)
+  const activeModCount = mods.filter((mod) => mod.muted !== true).length
   const slotItems = useMemo(
     () => computeSlotItems(node, app, 'image'),
     [node, app, mediaSelectorOpen],
@@ -273,6 +276,48 @@ export function TaskSegmentEditor({
     item.start_frame < first.start_frame ? item : first
   )).id
   const hasSelectedContinuityTargets = selectedSegments?.some((item) => item.id !== firstTaskSegmentId) === true
+  const isBulkEdit = selectedSegments != null && selectedSegments.length > 1 && onTrackSegmentsContentChange != null
+  const singleWindowEntries = windowTasks.filter((task) => task.id === segment.id)
+  const windowGroupNumber = singleWindowEntries[0]?.segmentNumber
+  const windowGroup = windowTasks.filter((task) => task.segmentNumber === windowGroupNumber)
+  const windowRoot = windowGroup.length > 1
+    && singleWindowEntries.every((task) => task.segmentNumber === windowGroupNumber)
+    ? editableSegments.find((item) => item.id === windowGroup[0].id)
+    : undefined
+  const canJoinWindow = isBulkEdit
+    ? windowSelectionUpdates != null
+    : singleWindowEntries.length > 0 && singleWindowEntries.every((task) => task.canJoin)
+  const hasMixedContinuity = isBulkEdit && selectedSegments.some((item) => (
+    (item.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE) !== continuityMode
+  ))
+  const jointDecode = isJointTask(segment, editableSegments[taskIndex + 1])
+  const contextOverlapFrames = normalizeContextOverlapFrames(segment.content.context_overlap_frames)
+  const canEditSegmentOverlap = (item: MultiTrackSegment) => (
+    item.id !== firstTaskSegmentId
+    && (item.content.task_mode ?? 'default') !== 'passthrough'
+    && isContextOverlapContinuityMode(item.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE)
+  )
+  const overlapTargets = isBulkEdit
+    ? selectedSegments.filter(canEditSegmentOverlap)
+    : canEditSegmentOverlap(segment) ? [segment] : []
+  const canEditContextOverlap = overlapTargets.length > 0
+  const displayedContextOverlap = overlapTargets.length > 0
+    ? normalizeContextOverlapFrames(overlapTargets[0].content.context_overlap_frames)
+    : contextOverlapFrames
+  const hasMixedContextOverlap = overlapTargets.length > 1 && overlapTargets.some((item) => (
+    normalizeContextOverlapFrames(item.content.context_overlap_frames) !== displayedContextOverlap
+  ))
+  const jointTargets = (isBulkEdit ? selectedSegments : [segment]).filter(
+    (item) => item.content.task_mode !== 'passthrough',
+  )
+  const hasMixedJointDecode = jointTargets.length > 1 && jointTargets.some((item) => (
+    (item.content.joint_decode === true) !== (jointTargets[0].content.joint_decode === true)
+  ))
+  const displayedJointDecode = !hasMixedJointDecode
+    && jointTargets.length > 0
+    && jointTargets[0].content.joint_decode === true
+  const windowLabel = windowTasks.some((task) => task.isChild)
+    ? windowTasks.find((task) => task.id === segment.id)?.label : undefined
   const promptVariant: MultiTrackUserPromptVariant = segment.content.user_prompt_variant === 'b' ? 'b' : 'a'
   const promptValue = editMode === 'combined'
     ? combinedPromptInput
@@ -289,22 +334,40 @@ export function TaskSegmentEditor({
       )).join('|')
     : segment.content.system_prompt || systemPromptDefault
   const promptResources = useMemo<PromptReferenceResource[]>(() => {
-    const imageResources = activeTaskImages(images).map((image, index) => ({
-      id: `image:${image.id}`,
-      type: 'image' as const,
-      index: index + 1,
-      label: t('multitrack.referencePicture', { n: index + 1 }),
-      detail: imageDisplayName(image),
-      token: `@${t('multitrack.referencePicture', { n: index + 1 })}`,
-      color: getSegmentTrackPresentation('task').backgroundColor,
-      thumbnailUrl: mediaContentToViewUrl({
-        source_type: image.source_type ?? 'input',
-        file_path: image.file_path,
-        local_path: image.local_path,
-        url: image.url,
-        slot_name: image.slot_name,
-      }) ?? undefined,
-    }))
+    const modResources = mods.filter((mod) => mod.muted !== true).map((mod, index) => {
+      const resourceIndex = index + 1
+      const label = t('multitrack.referencePicture', { n: resourceIndex })
+      return {
+        id: `mod:${mod.id}`,
+        type: 'image' as const,
+        index: resourceIndex,
+        label,
+        detail: taskModName(mod.file_path),
+        token: `@${label}`,
+        color: 'var(--refmod)',
+        thumbnailUrl: taskModPreviewUrl(mod.file_path),
+      }
+    })
+    const imageResources = activeTaskImages(images).map((image, index) => {
+      const resourceIndex = modResources.length + index + 1
+      const label = t('multitrack.referencePicture', { n: resourceIndex })
+      return {
+        id: `image:${image.id}`,
+        type: 'image' as const,
+        index: resourceIndex,
+        label,
+        detail: imageDisplayName(image),
+        token: `@${label}`,
+        color: getSegmentTrackPresentation('task').backgroundColor,
+        thumbnailUrl: mediaContentToViewUrl({
+          source_type: image.source_type ?? 'input',
+          file_path: image.file_path,
+          local_path: image.local_path,
+          url: image.url,
+          slot_name: image.slot_name,
+        }) ?? undefined,
+      }
+    })
     const videoTracks = mediaTracks.filter((track) => (
       track.type === 'video'
       && track.segments.some((item) => item.content.media_type === 'video')
@@ -355,8 +418,8 @@ export function TaskSegmentEditor({
           ?? getSegmentTrackPresentation('video').backgroundColor,
       }
     })
-    return [...imageResources, ...videoAudioResources, ...audioResources, ...videoResources]
-  }, [images, mediaTracks, t])
+    return [...modResources, ...imageResources, ...videoAudioResources, ...audioResources, ...videoResources]
+  }, [images, mediaTracks, mods, t])
 
   useEffect(() => {
     setDurationInput(formattedDuration)
@@ -461,24 +524,8 @@ export function TaskSegmentEditor({
     if (reselectImageId) {
       const replacement = { ...nextImages[0], id: reselectImageId }
       if (reselectImage?.shared_reference === true && onTrackSegmentsContentChange) {
-        const oldIdentity = taskImageIdentity(reselectImage)
-        const unsharedUpdates = new Map(
-          sharedTaskImageUpdates(editableSegments, reselectImage, false)
-            .map((update) => [update.segmentId, update.images]),
-        )
-        const replacementSourceSegments = editableSegments.map((item) => ({
-          ...item,
-          content: {
-            ...item.content,
-            images: item.id === segment.id
-              ? [replacement, ...(unsharedUpdates.get(item.id) ?? []).filter((image) => (
-                  taskImageIdentity(image) !== oldIdentity
-                ))]
-              : unsharedUpdates.get(item.id) ?? taskImages(item),
-          },
-        }))
         onTrackSegmentsContentChange(
-          sharedTaskImageUpdates(replacementSourceSegments, replacement, true).map((update) => ({
+          replaceSharedTaskImage(editableSegments, segment.id, reselectImage, replacement).map((update) => ({
             segmentId: update.segmentId,
             patch: { images: update.images },
           })),
@@ -537,9 +584,16 @@ export function TaskSegmentEditor({
   }
 
   function handleApplyPromptToAll() {
-    const patch = {
-      user_prompt: promptValue,
-      user_prompt_b: promptValue,
+    const patch: Partial<MultiTrackSegmentContent> = {}
+    if (segment.content.user_prompt?.trim()) {
+      patch.user_prompt = segment.content.user_prompt
+    }
+    if (segment.content.user_prompt_b?.trim()) {
+      patch.user_prompt_b = segment.content.user_prompt_b
+    }
+    if (Object.keys(patch).length === 0) {
+      setApplyPromptToAllOpen(false)
+      return
     }
     if (onTrackSegmentsContentChange) {
       onTrackSegmentsContentChange(editableSegments.map((item) => ({
@@ -558,11 +612,43 @@ export function TaskSegmentEditor({
       return
     }
 
+    if (patch.continuity_mode === 'context_window') {
+      if (windowSelectionUpdates) onTrackSegmentsContentChange(windowSelectionUpdates)
+      return
+    }
+
     onTrackSegmentsContentChange(selectedSegments.map((item) => ({
       segmentId: item.id,
       patch: patch.continuity_mode !== undefined && item.id === firstTaskSegmentId
         ? { ...patch, continuity_mode: MULTITRACK_DEFAULT_CONTINUITY_MODE }
         : patch,
+    })))
+  }
+
+  function handleContextOverlapChange(nextOverlap: number) {
+    const normalizedOverlap = normalizeContextOverlapFrames(nextOverlap)
+    if (!isBulkEdit) {
+      if (!canEditSegmentOverlap(segment)) return
+      onContentChange({ context_overlap_frames: normalizedOverlap })
+      return
+    }
+    if (overlapTargets.length === 0) return
+    onTrackSegmentsContentChange(overlapTargets.map((item) => ({
+      segmentId: item.id,
+      patch: { context_overlap_frames: normalizedOverlap },
+    })))
+  }
+
+  function handleJointDecodeChange(enabled: boolean) {
+    if (!isBulkEdit) {
+      if (mode === 'passthrough') return
+      onContentChange({ joint_decode: enabled })
+      return
+    }
+    if (jointTargets.length === 0) return
+    onTrackSegmentsContentChange(jointTargets.map((item) => ({
+      segmentId: item.id,
+      patch: { joint_decode: enabled },
     })))
   }
 
@@ -604,8 +690,42 @@ export function TaskSegmentEditor({
     })
   }
 
-  const imageGridColumns = images.length > 0 && images.length < 4 ? 'grid-cols-2' : 'grid-cols-3'
-  const imagePickerSurfaceClass = isImageDragOver ? 'border-primary bg-accent/20' : 'border-border bg-muted/20'
+  function handleSelectedMods(value: string) {
+    const updatedMods = appendTaskMods(mods, splitSelectedTaskMedia(value))
+    if (updatedMods !== mods) onContentChange({ mods: updatedMods })
+    setMediaSelectorOpen(false)
+  }
+
+  function applyTaskModUpdates(updates: TaskModUpdate[]) {
+    if (!updates.length) return
+    if (onTrackSegmentsContentChange) {
+      onTrackSegmentsContentChange(updates.map(({ segmentId, mods }) => ({ segmentId, patch: { mods } })))
+    } else {
+      const current = updates.find((update) => update.segmentId === segment.id)
+      if (current) onContentChange({ mods: current.mods })
+    }
+  }
+
+  function handleSharedModChange(mod: MultiTrackTaskMod, enabled: boolean, remove = false) {
+    if (enabled && !canShareTaskMod(editableSegments, mod)) return
+    applyTaskModUpdates(sharedTaskModUpdates(editableSegments, mod, enabled, remove ? segment.id : undefined))
+  }
+
+  function openReferencePicker(type: TaskReferencePicker) {
+    setReselectImageId(null)
+    setSelectorType(type)
+    setMediaSelectorOpen(true)
+  }
+
+  const assetCount = images.length + mods.length
+  const referenceActions = (
+    <TaskReferenceActions
+      imageCount={images.length}
+      modCount={mods.length}
+      openPicker={mediaSelectorOpen && !reselectImageId ? selectorType : null}
+      onPick={openReferencePicker}
+    />
+  )
   const containerRef = useRef<HTMLDivElement>(null)
   const editorContentRef = useRef<HTMLDivElement>(null)
   const imageGridRef = useRef<HTMLDivElement>(null)
@@ -651,12 +771,20 @@ export function TaskSegmentEditor({
     const observer = new ResizeObserver(update)
     observer.observe(target)
     return () => observer.disconnect()
-  }, [images.length])
+  }, [assetCount])
 
   const actionSharedSize = Math.round(Math.max(14, Math.min(imageCellWidth * 0.07, 28)))
   const actionNormalSize = Math.round(Math.max(14, Math.min(imageCellWidth * 0.08, 32)))
   const svgIconSize = Math.round(Math.max(10, Math.min(imageCellWidth * 0.05, 20)))
   const textIconSize = Math.round(Math.max(10, Math.min(imageCellWidth * 0.06, 18)))
+
+  function referenceControlMetrics(shared?: boolean) {
+    return {
+      buttonSize: shared ? actionSharedSize : actionNormalSize,
+      iconSize: svgIconSize,
+      muteFontSize: textIconSize,
+    }
+  }
 
   useEffect(() => {
     const container = containerRef.current
@@ -740,6 +868,7 @@ export function TaskSegmentEditor({
             <div
               ref={imageDropZoneRef}
               data-testid="task-image-drop-zone"
+              data-multitrack-guide-target="image-area"
               aria-label={t('multitrack.taskImageDropZone')}
               className={cn(
                 'task-image-drop-zone flex h-full min-h-0 w-full items-center justify-center rounded-md border border-dashed transition-colors',
@@ -757,41 +886,44 @@ export function TaskSegmentEditor({
                 if (!open) setReselectImageId(null)
               }}
             >
-              {images.length === 0 ? (
-                <PopoverTrigger asChild>
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    className={cn(
-                      'task-image-picker-empty flex aspect-square h-full max-h-full min-h-24 min-w-24 max-w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-md px-4 py-2 text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                      imagePickerSurfaceClass,
-                    )}
-                    aria-label={t('multitrack.taskImageDropZone')}
-                    onClick={() => setReselectImageId(null)}
-                    onKeyDown={(event) => {
-                      if (event.key !== 'Enter' && event.key !== ' ') return
-                      event.preventDefault()
-                      setMediaSelectorOpen(true)
-                    }}
-                  >
-                    <CloudUpload />
-                    <span className="text-[10px] font-semibold mt-1">{t('multitrack.selectImage')}</span>
-                    <span className="max-w-full whitespace-normal text-center text-[9px] text-muted-foreground">
-                      {t('multitrack.imageDropHint')}
-                    </span>
+              {assetCount === 0 ? (
+                <PopoverAnchor asChild>
+                  <div className="w-full max-w-56 p-2">
+                    {referenceActions}
                   </div>
-                </PopoverTrigger>
+                </PopoverAnchor>
               ) : (
                 <PopoverAnchor asChild>
                   <div
                     ref={imageGridRef}
                     data-testid="task-image-grid"
-                    className={cn(
-                      'task-image-grid relative grid h-full w-full auto-rows-max content-start gap-2 overflow-y-auto rounded-md p-3 transition-colors',
-                      imageGridColumns,
-                      imagePickerSurfaceClass,
-                    )}
+                    data-max-columns={assetCount < 4 ? 2 : 3}
+                    className="task-image-grid relative grid h-full w-full auto-rows-max content-start overflow-y-auto rounded-md p-3 transition-colors"
                   >
+                  {mods.map((mod, index) => (
+                    <TaskRefModCard
+                      key={`${segment.id}:${mod.id}`}
+                      mod={mod}
+                      index={index + 1}
+                      layout="editor"
+                      controlMetrics={referenceControlMetrics(mod.shared_reference)}
+                      canShare={mod.shared_reference === true || canShareTaskMod(editableSegments, mod)}
+                      onReselect={(path) => {
+                        const updates = replaceTaskMod(editableSegments, segment.id, mod, path)
+                        if (!updates) return false
+                        applyTaskModUpdates(updates)
+                        return true
+                      }}
+                      onShare={() => handleSharedModChange(mod, mod.shared_reference !== true)}
+                      onMute={() => onContentChange({
+                        mods: mods.map((item) => item.id === mod.id ? { ...item, muted: !item.muted } : item),
+                      })}
+                      onDelete={() => {
+                        if (mod.shared_reference) handleSharedModChange(mod, false, true)
+                        else onContentChange({ mods: mods.filter((item) => item.id !== mod.id) })
+                      }}
+                    />
+                  ))}
                   {images.map((image, index) => {
                     const imageUrl = mediaContentToViewUrl({
                       source_type: image.source_type ?? 'input',
@@ -802,9 +934,9 @@ export function TaskSegmentEditor({
                     })
                     const canShareImage = image.shared_reference === true
                       || canEnableSharedTaskImage(editableSegments, image)
-                    const actionSize = image.shared_reference ? actionSharedSize : actionNormalSize
-                    const iconSvgStyle = { width: `${svgIconSize}px`, height: `${svgIconSize}px` }
-                    const imageReferenceIndex = taskImageReferenceIndex(images, image.id, imageIndexOffset)
+                    const imageReferenceIndex = taskImageReferenceIndex(
+                      images, image.id, activeModCount ? activeModCount + 1 : imageIndexOffset,
+                    )
                     return (
                       <div
                         key={image.id}
@@ -820,6 +952,7 @@ export function TaskSegmentEditor({
                         aria-label={t('multitrack.reselectImage', { name: imageDisplayName(image) })}
                         onClick={() => {
                           setReselectImageId(image.id)
+                          setSelectorType('image')
                           setMediaSelectorOpen(true)
                         }}
                         onKeyDown={(event) => {
@@ -827,6 +960,7 @@ export function TaskSegmentEditor({
                           if (event.key !== 'Enter' && event.key !== ' ') return
                           event.preventDefault()
                           setReselectImageId(image.id)
+                          setSelectorType('image')
                           setMediaSelectorOpen(true)
                         }}
                         onDragStart={() => {
@@ -873,148 +1007,77 @@ export function TaskSegmentEditor({
                           aria-hidden="true"
                           className="pointer-events-none absolute inset-0 z-[5] bg-black/30 opacity-0 transition-opacity group-hover/task-image:opacity-100 group-focus-within/task-image:opacity-100"
                         />
-                        <div
-                          data-testid={`task-image-actions-${image.id}`}
-                          className="absolute right-0.5 top-1 z-10 flex gap-1 opacity-0 transition-opacity group-hover/task-image:opacity-100 group-focus-within/task-image:opacity-100"
-                        >
-                          <TooltipProvider>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                type="button"
-                                size="icon"
-                                variant={image.shared_reference === true ? 'secondary' : 'ghost'}
-                                data-testid={`task-image-shared-${image.id}`}
-                                className={`h-auto w-auto cursor-pointer bg-background/70 hover:bg-background/90 ${image.shared_reference === true ? 'text-highlight' : 'text-muted-foreground'}`}
-                                style={{ width: actionSize, height: actionSize }}
-                                aria-label={image.shared_reference === true
-                                  ? t('multitrack.disableSharedReference')
-                                  : t('multitrack.enableSharedReference')}
-                                aria-pressed={image.shared_reference === true}
-                                disabled={!canShareImage}
-                                onClick={(event) => {
-                                  event.stopPropagation()
-                                  handleSharedImageChange(image, image.shared_reference !== true)
-                                }}
-                                >
-                                  <Share2 style={iconSvgStyle} />
-                                </Button>
-                              </TooltipTrigger>
-                              <TooltipContent side="bottom" className="max-w-64">
-                                {canShareImage
-                                  ? t('multitrack.sharedImageReferenceTooltip')
-                                  : t('multitrack.sharedImageLimitTooltip')}
-                              </TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
-                          <TooltipProvider>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                  type="button"
-                                  size="icon"
-                                  variant={image.muted === true ? 'secondary' : 'ghost'}
-                                  data-testid={`task-image-muted-${image.id}`}
-                                  className={`h-auto w-auto cursor-pointer bg-background/70 font-bold hover:bg-background/90 ${image.muted === true ? 'text-destructive hover:text-destructive' : 'text-muted-foreground'}`}
-                                  style={{ width: actionSize, height: actionSize, fontSize: textIconSize }}
-                                  aria-label={image.muted === true ? t('multitrack.includeImage') : t('multitrack.bypassImage')}
-                                  aria-pressed={image.muted === true}
-                                  onClick={(event) => {
-                                    event.stopPropagation()
-                                    handleMutedImageChange(image.id, image.muted !== true)
-                                  }}
-                                >
-                                  M
-                                </Button>
-                              </TooltipTrigger>
-                              <TooltipContent side="bottom">
-                                {image.muted === true ? t('multitrack.includeImageTooltip') : t('multitrack.bypassImageTooltip')}
-                              </TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
-                          <TooltipProvider>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                  type="button"
-                                  size="icon"
-                                  variant="ghost"
-                                  className="h-auto w-auto cursor-pointer bg-background/70 text-muted-foreground font-bold hover:bg-background/90"
-                                  style={{ width: actionSize, height: actionSize }}
-                                  aria-label={t('multitrack.previewImage')}
-                                  disabled={!imageUrl}
-                                  onClick={(event) => {
-                                    event.stopPropagation()
-                                    onOpenImagePreview?.(image.id)
-                                  }}
-                                >
-                                  <Eye style={iconSvgStyle} />
-                                </Button>
-                              </TooltipTrigger>
-                              <TooltipContent side="bottom">{t('multitrack.previewImage')}</TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
-                          <TooltipProvider>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                  type="button"
-                                  size="icon"
-                                  variant="ghost"
-                                  className="h-auto w-auto cursor-pointer bg-background/70 text-destructive hover:bg-background/90 hover:text-destructive"
-                                  style={{ width: actionSize, height: actionSize }}
-                                  aria-label={t('multitrack.deleteImage')}
-                                  onClick={(event) => {
-                                    event.stopPropagation()
-                                    handleDeleteImage(image.id)
-                                  }}
-                                >
-                                  <Trash2 style={iconSvgStyle} />
-                                </Button>
-                              </TooltipTrigger>
-                              <TooltipContent side="bottom">{t('multitrack.deleteImage')}</TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
-                        </div>
+                        <TaskReferenceControls
+                          layout="editor"
+                          metrics={referenceControlMetrics(image.shared_reference)}
+                          testId={`task-image-actions-${image.id}`}
+                          shared={image.shared_reference}
+                          muted={image.muted}
+                          canShare={canShareImage}
+                          canPreview={Boolean(imageUrl)}
+                          share={{
+                            label: t(image.shared_reference ? 'multitrack.disableSharedReference' : 'multitrack.enableSharedReference'),
+                            tooltip: t(canShareImage ? 'multitrack.sharedImageReferenceTooltip' : 'multitrack.sharedImageLimitTooltip'),
+                            testId: `task-image-shared-${image.id}`,
+                            onClick: () => handleSharedImageChange(image, image.shared_reference !== true),
+                          }}
+                          mute={{
+                            label: t(image.muted ? 'multitrack.includeImage' : 'multitrack.bypassImage'),
+                            tooltip: t(image.muted ? 'multitrack.includeImageTooltip' : 'multitrack.bypassImageTooltip'),
+                            testId: `task-image-muted-${image.id}`,
+                            onClick: () => handleMutedImageChange(image.id, image.muted !== true),
+                          }}
+                          preview={{
+                            label: t('multitrack.previewImage'),
+                            onClick: () => onOpenImagePreview?.(image.id),
+                          }}
+                          remove={{
+                            label: t('multitrack.deleteImage'),
+                            onClick: () => handleDeleteImage(image.id),
+                          }}
+                        />
                         {imageReferenceIndex !== null ? (
-                          <span
-                            data-testid={`task-image-index-${image.id}`}
-                            className="absolute bottom-0 left-0 z-10 min-w-5 rounded-sm bg-black/50 px-1.5 py-0.5 text-center text-[9px] font-semibold leading-none text-white"
-                          >
-                            {imageReferenceIndex}
-                          </span>
+                          <TaskReferenceIndex
+                            index={imageReferenceIndex}
+                            testId={`task-image-index-${image.id}`}
+                          />
                         ) : null}
                       </div>
                     )
                   })}
-                  {images.length < MAX_TASK_IMAGES && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="task-image-grid-add aspect-square h-auto w-full self-start border-dashed text-muted-foreground"
-                      aria-label={t('multitrack.selectImage')}
-                      onClick={() => {
-                        setReselectImageId(null)
-                        setMediaSelectorOpen(true)
-                      }}
+                  {(images.length < MAX_TASK_IMAGES || mods.length < MAX_TASK_MODS) && (
+                    <div
+                      data-testid="task-reference-add-item"
+                      className="task-image-grid-add flex aspect-square min-h-fit w-full min-w-0 items-center rounded-md border border-dashed border-border p-1"
                     >
-                      <Plus className="h-7 w-7" />
-                    </Button>
+                      {referenceActions}
+                    </div>
                   )}
                   </div>
                 </PopoverAnchor>
               )}
               <PopoverContent className="w-auto p-0" align="end">
-                <MediaSelector
-                  key={reselectImageId ?? 'add-images'}
-                  value={imageSelectorValue(reselectImage)}
-                  mediaType="image"
-                  defaultTab={imageSelectorTab(reselectImage)}
-                  allowMultipleSelection={!reselectImageId}
-                  maxSelectionCount={reselectImageId ? 1 : MAX_TASK_IMAGES - images.length}
-                  slotItems={slotItems}
-                  onChange={handleSelectedMedia}
-                />
+                {selectorType === 'mod' ? (
+                  <MediaSelector
+                    key="add-mods"
+                    value=""
+                    mediaType="mod"
+                    allowMultipleSelection
+                    maxSelectionCount={MAX_TASK_MODS - mods.length}
+                    onChange={handleSelectedMods}
+                  />
+                ) : (
+                  <MediaSelector
+                    key={reselectImageId ?? 'add-images'}
+                    value={imageSelectorValue(reselectImage)}
+                    mediaType="image"
+                    defaultTab={imageSelectorTab(reselectImage)}
+                    allowMultipleSelection={!reselectImageId}
+                    maxSelectionCount={reselectImageId ? 1 : MAX_TASK_IMAGES - images.length}
+                    slotItems={slotItems}
+                    onChange={handleSelectedMedia}
+                  />
+                )}
               </PopoverContent>
             </Popover>
             </div>
@@ -1055,6 +1118,7 @@ export function TaskSegmentEditor({
                     promptTab === 'user' ? 'bg-background text-primary hover:bg-background/90 hover:text-primary' : 'text-muted-foreground',
                   )}
                   onClick={() => setPromptTab('user')}
+                  data-multitrack-guide-target="user-prompt"
                 >
                   {t('multitrack.userPrompt')}
                 </Button>
@@ -1124,7 +1188,7 @@ export function TaskSegmentEditor({
           )}
           {editMode === 'combined' ? (
             <div className="flex min-h-0 flex-1 flex-col gap-1 p-2">
-              <div className="relative h-full min-h-0 flex-1 overflow-hidden rounded-md bg-card">
+              <div data-multitrack-guide-target="user-prompt" className="relative h-full min-h-0 flex-1 overflow-hidden rounded-md bg-card">
                 <PromptContentEditor
                   ariaLabel={t('multitrack.prompt')}
                   placeholder={promptPlaceholder}
@@ -1170,6 +1234,100 @@ export function TaskSegmentEditor({
               </div>
             </div>
           )}
+          {format === 'MiniMax' && jointTargets.length > 0 && (
+            <div
+              data-testid="task-motion-context-controls"
+              className="flex shrink-0 flex-nowrap items-center gap-4 overflow-x-auto border-t border-border px-3 py-2"
+            >
+              <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                <TooltipProvider delayDuration={300}>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="text-xs text-muted-foreground">{t('multitrack.contextOverlapFrames')}</span>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom" className="max-w-80 whitespace-pre-line">
+                      {t('multitrack.contextOverlapFramesTooltip')}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+                <Select
+                  disabled={!canEditContextOverlap}
+                  value={hasMixedContextOverlap ? '' : String(displayedContextOverlap)}
+                  onValueChange={(value) => handleContextOverlapChange(Number(value))}
+                >
+                  <SelectTrigger
+                    aria-label={t('multitrack.contextOverlapFrames')}
+                    className="h-7 w-20 bg-card text-xs tabular-nums"
+                  >
+                    <SelectValue placeholder={t('multitrack.mixedValue')} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {MULTITRACK_CONTEXT_OVERLAP_OPTIONS.map((frames) => (
+                      <SelectItem key={frames} value={String(frames)}>
+                        <span className="text-xs tabular-nums">{frames}</span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                <TooltipProvider delayDuration={300}>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="text-xs text-muted-foreground">{t('multitrack.jointDecode')}</span>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom" className="max-w-80 whitespace-pre-line">
+                      {t('multitrack.jointDecodeTooltip')}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+                <Switch
+                  aria-label={t('multitrack.jointDecode')}
+                  checked={displayedJointDecode}
+                  aria-checked={hasMixedJointDecode ? 'mixed' : displayedJointDecode}
+                  className={hasMixedJointDecode ? 'opacity-70' : undefined}
+                  onCheckedChange={handleJointDecodeChange}
+                />
+              </div>
+            </div>
+          )}
+          {windowRoot && (windowRoot.id === segment.id || onTrackSegmentsContentChange) && (
+            <div className="flex shrink-0 flex-nowrap items-center gap-4 overflow-x-auto border-t border-border px-3 py-2">
+              {([
+                {
+                  field: 'context_window_continuation',
+                  label: t('multitrack.contextWindowContinuation'),
+                  value: windowRoot.content.context_window_continuation ?? 70,
+                  min: 0, max: 100, step: 1,
+                },
+                {
+                  field: 'context_window_overlap',
+                  label: t('multitrack.contextWindowOverlap'),
+                  value: windowRoot.content.context_window_overlap ?? 39,
+                  min: 5, step: 17,
+                },
+              ] as const).map(({ field, label, value, min, step, ...limits }) => (
+                <div key={field} className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                  <span className="text-xs text-muted-foreground">{label}</span>
+                  <NumberInput
+                    key={windowRoot.id}
+                    aria-label={label}
+                    className="w-24"
+                    value={value}
+                    min={min}
+                    step={step}
+                    {...limits}
+                    commitOnBlur
+                    onChange={(next) => {
+                      const patch = { [field]: min + Math.round((next - min) / step) * step }
+                      if (windowRoot.id === segment.id) onContentChange(patch)
+                      else onTrackSegmentsContentChange?.([{ segmentId: windowRoot.id, patch }])
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
           </div>
         </ResizablePanel>
         </ResizablePanelGroup>
@@ -1178,7 +1336,7 @@ export function TaskSegmentEditor({
       <div className="relative flex shrink-0 items-center justify-between border-t border-dashed border-border p-2">
         <Tabs value={editMode} onValueChange={(value) => setEditMode(value as EditMode)} className={showEditModeToggle ? undefined : 'hidden'}>
           <TabsList className="h-8 bg-card">
-            <TabsTrigger value="individual" className="text-[10px]">{t('multitrack.individualEdit')}</TabsTrigger>
+            <TabsTrigger value="individual" className="text-[10px]" data-multitrack-guide-target={editMode === 'combined' ? 'individual-mode' : undefined}>{t('multitrack.individualEdit')}</TabsTrigger>
             <TabsTrigger value="combined" className="text-[10px]">{t('multitrack.combinedEdit')}</TabsTrigger>
           </TabsList>
         </Tabs>
@@ -1207,7 +1365,11 @@ export function TaskSegmentEditor({
           ) : (
             <div className="flex items-center gap-1 text-muted-foreground">
               <div className="flex flex-col items-center">
-                <span className="text-[10px] text-primary">{t('multitrack.taskNumber', { n: taskIndex + 1 })}</span>
+                <span className="text-[10px] text-primary">
+                  {t('multitrack.taskNumber', {
+                    n: formatJointTaskLabel(windowLabel ?? taskIndex + 1, jointDecode, t),
+                  })}
+                </span>
                 <span className="text-[10px] mt-0.5 tabular-nums">{formattedDuration}</span>
               </div>
               {onDurationChange && (
@@ -1229,7 +1391,7 @@ export function TaskSegmentEditor({
         <div className="flex items-center gap-2">
           {format === 'MiniMax' && mode !== 'passthrough' && (taskIndex > 0 || hasSelectedContinuityTargets) && (
             <Select
-              value={continuityMode}
+              value={hasMixedContinuity || (isBulkEdit && continuityMode === 'context_window') ? '' : continuityMode}
               onValueChange={(value) => handleDropdownContentChange({
                 continuity_mode: value as MultiTrackContinuityMode,
               })}
@@ -1237,18 +1399,19 @@ export function TaskSegmentEditor({
               <TooltipProvider delayDuration={300}>
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <SelectTrigger aria-label={t('multitrack.continuityMode')} className="h-8 w-28 bg-card text-[10px]">
-                      <SelectValue />
+                    <SelectTrigger data-multitrack-guide-target="continuity-mode" aria-label={t('multitrack.continuityMode')} className="h-8 w-28 bg-card text-[10px]">
+                      <SelectValue placeholder={t('multitrack.continuityMode')} />
                     </SelectTrigger>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom" className="max-w-72">
+                  <TooltipContent side="bottom" className="max-w-80 whitespace-pre-line">
                     {t('multitrack.continuityModeTooltip')}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
               <SelectContent>
                 {MULTITRACK_CONTINUITY_MODES.map((continuityOption) => (
-                  <SelectItem key={continuityOption} value={continuityOption}>
+                  <SelectItem key={continuityOption} value={continuityOption}
+                    disabled={continuityOption === 'context_window' && !canJoinWindow}>
                     <span className="text-[10px]">{t(`multitrackContinuityModes.${continuityOption}`)}</span>
                   </SelectItem>
                 ))}
@@ -1267,7 +1430,7 @@ export function TaskSegmentEditor({
                       <SelectValue />
                     </SelectTrigger>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom" className="max-w-72">
+                  <TooltipContent side="bottom" className="max-w-72 whitespace-pre-line">
                     {t('multitrack.refImageSizeTooltip')}
                   </TooltipContent>
                 </Tooltip>
@@ -1285,7 +1448,7 @@ export function TaskSegmentEditor({
             <TooltipProvider delayDuration={300}>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <SelectTrigger aria-label={t('multitrack.taskMode')} className="h-8 w-24 bg-card text-[10px]">
+                  <SelectTrigger data-multitrack-guide-target="generation-type" aria-label={t('multitrack.taskMode')} className="h-8 w-24 bg-card text-[10px]">
                     <SelectValue />
                   </SelectTrigger>
                 </TooltipTrigger>

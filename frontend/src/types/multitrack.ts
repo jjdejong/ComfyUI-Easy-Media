@@ -2,7 +2,7 @@ export type MultiTrackType = 'task' | 'video' | 'audio' | 'subtitle'
 
 export type MultiTrackTaskMode = 'default' | 'l2v' | 'ref' | 'edit' | 'passthrough'
 
-export type MultiTrackContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap'
+export type MultiTrackContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap' | 'context_window'
 
 export type MultiTrackRefImageSize = 'match' | 'max'
 
@@ -35,6 +35,14 @@ export interface MultiTrackTaskImage {
   muted?: boolean
 }
 
+export interface MultiTrackTaskMod {
+  id: string
+  file_path: string
+  shared_reference?: boolean
+  shared_reference_copy?: boolean
+  muted?: boolean
+}
+
 export interface MultiTrackSegmentContent {
   media_type: MultiTrackMediaType
   source_type?: MultiTrackSourceType
@@ -50,9 +58,19 @@ export interface MultiTrackSegmentContent {
   system_prompt?: string
   task_mode?: MultiTrackTaskMode
   continuity_mode?: MultiTrackContinuityMode
+  context_overlap_frames?: number
+  joint_decode?: boolean
+  context_window_continuation?: number
+  /** Legacy Tela overlap, migrated on load. */
+  context_length?: number | string
+  context_window_overlap?: number
   ref_image_size?: MultiTrackRefImageSize
   images?: MultiTrackTaskImage[]
+  mods?: MultiTrackTaskMod[]
   duration?: number
+  reference_fps?: number
+  reference_interval?: number
+  reference_source_range?: { start: number; end: number }
   volume_db?: number
   muted?: boolean
   speed?: number

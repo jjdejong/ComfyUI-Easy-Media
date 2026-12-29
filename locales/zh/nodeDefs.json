@@ -1,4 +1,92 @@
 {
+  "easy panoramaToVideo": {
+    "display_name": "全景图转 360° 环绕帧",
+    "description": "输入一张 2:1 全景图，镜头原地旋转一周。输出图像批次，可接入创建视频节点。",
+    "inputs": {
+      "image": {
+        "name": "全景图"
+      },
+      "projection": {
+        "name": "投影方式",
+        "options": {
+          "cylindrical": "柱面",
+          "equirectangular": "等距柱状（球面全景）"
+        }
+      },
+      "width": {
+        "name": "宽度"
+      },
+      "height": {
+        "name": "高度"
+      },
+      "seconds": {
+        "name": "时长（秒）"
+      },
+      "fps": {
+        "name": "帧率"
+      },
+      "direction": {
+        "name": "方向",
+        "options": {
+          "clockwise": "顺时针",
+          "counterclockwise": "逆时针"
+        }
+      },
+      "start_yaw": {
+        "name": "起始偏航角（°）",
+        "tooltip": "相对于全景图中心的水平角度。"
+      },
+      "pitch": {
+        "name": "俯仰角（°）"
+      },
+      "hfov": {
+        "name": "水平视场角（°）",
+        "tooltip": "镜头水平方向的可视角度。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图像帧"
+      },
+      "1": {
+        "name": "帧率"
+      }
+    }
+  },
+  "easy streetViewToVideo": {
+    "display_name": "Google 街景转 360° 环绕帧",
+    "description": "在内嵌地图上选择位置，运行时自动旋转街景并逐帧输出图像批次。无需 API 密钥。",
+    "inputs": {
+      "location": {
+        "name": "街景位置",
+        "tooltip": "单击地图更新坐标，双击进入街景。也可以粘贴街景链接或输入纬度和经度。"
+      },
+      "radius": {
+        "name": "搜索半径（米）",
+        "tooltip": "匹配的街景距选定位置超过此距离时停止采集。"
+      },
+      "width": {
+        "name": "宽度"
+      },
+      "height": {
+        "name": "高度"
+      },
+      "seconds": {
+        "name": "时长（秒）"
+      },
+      "fps": {
+        "name": "帧率"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图像帧"
+      },
+      "1": {
+        "name": "帧率"
+      }
+    }
+  },
   "easy compareVideos": {
     "display_name": "视频对比",
     "description": "使用交互式对比滑块左右并排预览源视频和输出视频。当两个输入都连接时，以输出视频时长为准。",
@@ -367,6 +455,52 @@
       }
     }
   },
+  "easy taeLoader": {
+    "display_name": "TAE 加载器",
+    "description": "从 models/vae_approx 加载预览解码器，连接到模型加载器打包的预览 VAE。",
+    "inputs": { "vae_name": { "name": "TAE 模型" } },
+    "outputs": { "0": { "name": "预览 VAE" } }
+  },
+  "easy telaLoader": {
+    "display_name": "Tela 加载器",
+    "description": "「模型加载器」可直连多轨项目。「Tela 服务配置」可连接 FastUse H3 的「开始加载」，此时由 H3 选择扩散模型。切换权重前请先停止引擎。",
+    "inputs": {
+      "engine": { "name": "引擎" },
+      "diffusion_model": { "name": "扩散模型" },
+      "text_encoder": { "name": "文本编码器", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "video_vae": { "name": "视频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "audio_vae": { "name": "音频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "spark": { "name": "Spark" },
+      "spectral": { "name": "Spectral" }
+    },
+    "outputs": {
+      "0": {
+        "name": "Tela 服务配置",
+        "tooltip": "连接 FastUse H3 模型加载器的「开始加载」输入。底模由 H3 选择，运行多轨项目时自动启动 Tela。"
+      },
+      "1": { "name": "模型加载器" }
+    }
+  },
+  "easy telaRender": {
+    "display_name": "Tela 渲染",
+    "inputs": {
+      "model_loader": { "name": "模型加载器" },
+      "task": { "name": "渲染任务" },
+      "refs": { "name": "参考素材" },
+      "tela_config": { "name": "Tela 服务配置" }
+    },
+    "outputs": { "0": { "name": "渲染结果" } }
+  },
+  "easy telaLoraLoader": {
+    "display_name": "Tela LoRA 加载器",
+    "description": "为 Tela 模型追加 LoRA，可串接多个节点。",
+    "inputs": {
+      "model_loader": { "name": "模型加载器" },
+      "lora_name": { "name": "LoRA" },
+      "strength": { "name": "强度" }
+    },
+    "outputs": { "0": { "name": "模型加载器" } }
+  },
   "easy modelLoaderPack": {
     "display_name": "模型加载器打包",
     "description": "将模型组件组合为兼容 FastUse 节点的 FAST_MODEL_LOADER。",
@@ -374,7 +508,8 @@
       "model": { "name": "模型" },
       "clip": { "name": "CLIP" },
       "vae": { "name": "VAE" },
-      "audio_vae": { "name": "音频 VAE" }
+      "audio_vae": { "name": "音频 VAE" },
+      "preview_vae": { "name": "预览 VAE" }
     },
     "outputs": {
       "0": { "name": "模型加载器" }
@@ -871,12 +1006,13 @@
       "4": { "name": "图像" },
       "5": { "name": "音频" },
       "6": { "name": "视频" },
-      "7": { "name": "图像索引" }
+      "7": { "name": "图像索引" },
+      "9": { "name": "模组" }
     }
   },
   "easy multiTrackPromptEnhancer": {
     "display_name": "多轨提示词增强器",
-    "description": "调用 MiniMax H3-Context-IR、第三方多模态大模型或本地 llama.cpp 模型，根据多轨任务提示词和参考媒体反推并增强视频提示词。",
+    "description": "调用 MiniMax H3-Context-IR、第三方多模态大模型、本地 llama.cpp、OpenAI 兼容服务（支持 Strata）或自定义 CLIP，根据多轨任务提示词和参考媒体增强视频提示词。",
     "inputs": {
       "system_prompt": { "name": "系统提示词", "tooltip": "可选的系统指令输入；MiniMax H3 会忽略此输入。" },
       "user_prompt": { "name": "用户提示词", "tooltip": "用户提示词输入；MiniMax H3 要求内容非空。" },
@@ -884,17 +1020,26 @@
       "length": { "name": "帧数", "tooltip": "MiniMax 对齐帧数，将按最近整数换算为 4–15 秒。" },
       "images": { "name": "图像", "tooltip": "支持单张图像、图像批次或列表。H3 会逐张上传；第三方模型输入会限制在 200 万像素以内。" },
       "video": { "name": "视频", "tooltip": "支持视频或视频列表。厂商支持当前来源时优先传入公网视频 URL 或本地视频数据；不支持时才对每个视频最多均匀抽取 24 帧。原生视频上传最多保留 15 秒，RunningHub 视频还会限制为 10MB。" },
-      "audio": { "name": "音频", "tooltip": "用于 H3 r2va 的音频或音频列表，逐个上传至 MiniMax；第三方模型不会传入音频。" },
+      "audio": { "name": "音频", "tooltip": "用于 H3 r2va 和自定义 CLIP 的音频或音频列表。" },
       "files": { "name": "文件", "tooltip": "预留文件输入口，等待后续服务接入。" },
-      "llama_model": { "name": "llama.cpp 模型", "tooltip": "本地 llama.cpp 模型输入，仅选择本地模型时才会加载。需要安装 ComfyUI-llama-cpp_vlm 提供的 llama_cpp_instruct_adv 节点：https://github.com/lihaoyun6/ComfyUI-llama-cpp_vlm" },
-      "model": { "name": "模型", "tooltip": "选择用于增强提示词的服务厂商与模型。" },
+      "model_llama_model": { "name": "llama.cpp 模型", "tooltip": "连接本地 llama.cpp 模型。需要安装 ComfyUI-llama-cpp_vlm 提供的 llama_cpp_instruct_adv 节点：https://github.com/lihaoyun6/ComfyUI-llama-cpp_vlm" },
+      "model": { "name": "模型", "tooltip": "选择用于增强提示词的模型。" },
+      "model_clip": { "name": "CLIP", "tooltip": "连接支持生成文本的 CLIP 模型。" },
+      "model_max_length": { "name": "最大生成长度", "tooltip": "最多生成的令牌数。" },
+      "model_temperature": { "name": "温度", "tooltip": "采样温度。" },
+      "model_thinking": { "name": "思考", "tooltip": "模型支持时启用思考模式。" },
       "inference_mode": { "name": "推理模式", "tooltip": "one by one：逐项处理输入列表，同一项内的多图批次会一起推理；images：把所有列表项中的全部图片合并到一次提示中；video：把每个图片列表项分别视为一个视频片段。" },
       "force_offload": { "name": "强制卸载", "tooltip": "推理完成后卸载本地 llama.cpp 模型以释放内存。" },
+      "base_url": { "name": "请求地址", "tooltip": "本地 OpenAI 兼容服务根地址、/v1 地址或完整 Chat Completions 地址，支持代理路径前缀。支持 Strata 等本地 OpenAI 兼容服务。默认留空，优先读取 config.yaml 的 OPENAI_LOCAL_BASE_URL；配置也为空时使用 http://127.0.0.1:8080/v1。节点手动填写的地址优先。" },
+      "model_name": { "name": "服务模型名", "tooltip": "支持 Strata 等本地 OpenAI 兼容服务。默认留空，读取 OPENAI_LOCAL_MODEL_NAME 配置，再通过 /v1/models 发现唯一模型；多个模型无法确定时请填写。" },
+      "force_unload": { "name": "卸载服务模型", "tooltip": "默认关闭。推理结束后单独调用 /v1/unload?wait=1 释放模型，适用于 Strata 等支持该接口的服务；其他服务保持关闭。" },
+      "reasoning_effort": { "name": "思考等级", "tooltip": "默认 high；向服务发送 none、low、medium 或 high 思考等级。Strata 的 none 表示关闭思考。只输出最终回答，思考内容不会传入后续提示词；思考会占用总输出令牌数。" },
+      "temperature": { "name": "温度", "tooltip": "采样温度；0 使用贪心解码。" },
       "ratio": { "name": "宽高比", "tooltip": "海螺官方接口；纯文本 adaptive 请求使用 16:9。" },
       "return_async": { "name": "异步返回", "tooltip": "当前仅在 h3-context-ir 有效；开启时不进行任务查询。" },
-      "apikey": { "name": "API 密钥", "tooltip": "服务 API 密钥。留空时从 config.yaml 或环境变量读取对应厂商的密钥。" },
+      "apikey": { "name": "API 密钥", "tooltip": "服务 API 密钥。留空时从 config.yaml 或环境变量读取对应厂商的密钥；本地 OpenAI 兼容服务读取 OPENAI_LOCAL_API_KEY，未启用认证时可以留空。" },
       "max_size": { "name": "图片或视频最大尺寸", "tooltip": "本地 llama.cpp 模型会将其作为 max_size，限制所有推理模式的输入图片尺寸。" },
-      "max_tokens": { "name": "最大令牌数", "tooltip": "第三方模型最多生成的输出令牌数。" },
+      "max_tokens": { "name": "最大输出令牌数", "tooltip": "最多生成的输出令牌数，含思考，不是上下文长度。本地 OpenAI 兼容服务默认为空，不发送该字段，使用服务默认值；手动填写正整数时才设置上限。输入与输出须在上下文容量内，指定额度超限且服务明确返回可识别的剩余额度时重试一次，不裁剪输入。" },
       "seed": { "name": "随机种", "tooltip": "ComfyUI 常规随机种，由兼容的第三方大模型接口使用。" },
       "enabled": { "name": "启用", "tooltip": "开启时增强提示词；关闭时不调用所选模型，直接原样输出用户提示词。" },
       "api_account": { "name": "API 账户", "tooltip": "显示当前厂商余额并提供余额页面和 API Key 管理入口，不参与提示词增强执行。" }
@@ -910,15 +1055,24 @@
     "description": "使用每个任务时间范围内的媒体逐个增强轨道信息中的任务片段提示词，将结果写回对应片段，并输出更新后的项目数据与分段提示词列表。",
     "inputs": {
       "tracks_info": { "name": "轨道信息", "tooltip": "需要逐片段增强任务提示词的多轨项目数据。" },
-      "llama_model": { "name": "llama.cpp 模型", "tooltip": "本地 llama.cpp 模型输入，仅选择本地模型时才会加载。需要安装 ComfyUI-llama-cpp_vlm 提供的 llama_cpp_instruct_adv 节点：https://github.com/lihaoyun6/ComfyUI-llama-cpp_vlm" },
-      "model": { "name": "模型", "tooltip": "选择用于增强每个任务片段提示词的服务厂商与模型。" },
+      "model_llama_model": { "name": "llama.cpp 模型", "tooltip": "连接本地 llama.cpp 模型。需要安装 ComfyUI-llama-cpp_vlm 提供的 llama_cpp_instruct_adv 节点：https://github.com/lihaoyun6/ComfyUI-llama-cpp_vlm" },
+      "model": { "name": "模型", "tooltip": "选择用于增强每个任务片段提示词的模型。" },
+      "model_clip": { "name": "CLIP", "tooltip": "连接支持生成文本的 CLIP 模型。" },
+      "model_max_length": { "name": "最大生成长度", "tooltip": "最多生成的令牌数。" },
+      "model_temperature": { "name": "温度", "tooltip": "采样温度。" },
+      "model_thinking": { "name": "思考", "tooltip": "模型支持时启用思考模式。" },
       "inference_mode": { "name": "推理模式", "tooltip": "设置本地 llama.cpp 如何处理当前任务时间范围内的图片和视频媒体。" },
       "force_offload": { "name": "强制卸载", "tooltip": "每次本地推理完成后卸载 llama.cpp 模型以释放内存。" },
+      "base_url": { "name": "请求地址", "tooltip": "本地 OpenAI 兼容服务根地址、/v1 地址或完整 Chat Completions 地址，支持代理路径前缀。支持 Strata 等本地 OpenAI 兼容服务。默认留空，优先读取 config.yaml 的 OPENAI_LOCAL_BASE_URL；配置也为空时使用 http://127.0.0.1:8080/v1。节点手动填写的地址优先。" },
+      "model_name": { "name": "服务模型名", "tooltip": "支持 Strata 等本地 OpenAI 兼容服务。默认留空，读取 OPENAI_LOCAL_MODEL_NAME 配置，再通过 /v1/models 发现唯一模型；多个模型无法确定时请填写。" },
+      "force_unload": { "name": "卸载服务模型", "tooltip": "默认关闭。每个任务结束后单独调用 /v1/unload?wait=1，适用于 Strata 等支持该接口的服务；其他服务保持关闭。" },
+      "reasoning_effort": { "name": "思考等级", "tooltip": "默认 high；向服务发送 none、low、medium 或 high 思考等级。Strata 的 none 表示关闭思考。只输出最终回答，思考内容不会传入后续提示词；思考会占用总输出令牌数。" },
+      "temperature": { "name": "温度", "tooltip": "采样温度；0 使用贪心解码。" },
       "ratio": { "name": "宽高比", "tooltip": "海螺官方接口的输出宽高比。" },
       "return_async": { "name": "异步返回", "tooltip": "为保证增强文本可以写回项目，本节点始终等待每个任务完成。" },
-      "apikey": { "name": "API 密钥", "tooltip": "服务 API 密钥。留空时从 config.yaml 或环境变量读取对应厂商的密钥。" },
+      "apikey": { "name": "API 密钥", "tooltip": "服务 API 密钥。留空时从 config.yaml 或环境变量读取对应厂商的密钥；本地 OpenAI 兼容服务读取 OPENAI_LOCAL_API_KEY，未启用认证时可以留空。" },
       "max_size": { "name": "最大尺寸", "tooltip": "本地 llama.cpp 视觉推理前使用的图片长边上限。" },
-      "max_tokens": { "name": "最大令牌数", "tooltip": "第三方模型最多生成的输出令牌数。" },
+      "max_tokens": { "name": "最大输出令牌数", "tooltip": "最多生成的输出令牌数，含思考，不是上下文长度。本地 OpenAI 兼容服务默认为空，不发送该字段，使用服务默认值；手动填写正整数时才设置上限。输入与输出须在上下文容量内，指定额度超限且服务明确返回可识别的剩余额度时重试一次，不裁剪输入。" },
       "seed": { "name": "随机种", "tooltip": "对每个任务片段使用的 ComfyUI 随机种。" },
       "enabled": { "name": "启用", "tooltip": "开启时增强并覆盖全部任务提示词；关闭时返回未修改的项目副本及当前提示词列表。" },
       "api_account": { "name": "API 账户", "tooltip": "显示当前厂商余额并提供余额页面和 API Key 管理入口，不参与提示词增强执行。" }
@@ -1228,7 +1382,7 @@
       "length": { "name": "视频帧数" },
       "ref_image_size": {
         "name": "参考图像尺寸",
-        "tooltip": "参考图像尺寸调整。“match”会将每张参考图像缩放（仅缩小，保持宽高比）至生成图像的像素区域；“max”的短边上限为 2048 像素（仅缩小，不放大），以实现最佳的身份保真度。参考词元会贯穿每个采样步骤，因此“max”的运行速度可能慢几倍。",
+        "tooltip": "匹配生成尺寸（Match）以生成画面像素数为上限，保持宽高比。最大参考尺寸（Max）将短边限制在 2048 像素内，保留更多主体细节。两种模式均仅缩小，宽高再对齐至 32 像素的倍数。参考图 Token 参与每步采样，大图可能显著增加显存占用和耗时。",
         "options": {
           "match": "匹配生成尺寸",
           "max": "最大参考尺寸"
@@ -1261,7 +1415,7 @@
   },
   "easy MiniMaxH3MotionContextHard": {
     "display_name": "简易 MiniMax H3 硬上下文",
-    "description": "保留 Motion Context 0.4 原生视频与音频关键帧，同时只硬锁定最后 5 帧视频；音频保持生成，使锁定语音能够驱动新的口型。",
+    "description": "默认使用 Motion Context 原生引导并硬锁最后 5 帧视频。联合解码硬锁完整视频前缀时，保留音频引导，跳过重复的视频关键帧。",
     "inputs": {
       "conditioning": { "name": "条件" },
       "vae": { "name": "VAE" },
@@ -1270,7 +1424,19 @@
       "context_length": { "name": "视频上下文长度" },
       "video_transition_steps": { "name": "视频过渡步数" },
       "audio_transition_steps": { "name": "音频过渡步数" },
-      "video_anchor_only": { "name": "仅视频锚点" }
+      "video_anchor_only": { "name": "仅视频锚点" },
+      "masked_hold": {
+        "name": "掩码锁定",
+        "tooltip": "实验功能。在采样潜空间中锁定完整的音视频前缀。"
+      },
+      "geiru_drop": {
+        "name": "Geiru 裁尾",
+        "tooltip": "配合掩码锁定使用上一片段保存的 Geiru 音频过渡。"
+      },
+      "hold_full_video_prefix": {
+        "name": "硬锁完整视频前缀",
+        "tooltip": "用于可拼接的联合解码片段。完整锁定上一片段继承的视频前缀，跳过重复的视频引导，并保留音频锁定。"
+      }
     },
     "outputs": {
       "0": { "name": "条件" },
@@ -1426,6 +1592,23 @@
           "ultra": "逆天"
         }
       },
+      "ref2va_mode": {
+        "name": "参考编码模式",
+        "tooltip": "自动模式仅在当前片段包含参考视频且 codecopsd-codec 可用时启用 CodecOPSD。官方模式始终使用原生 H3。自定义模式可单独设置参考编码选项。",
+        "options": {"auto": "自动", "native": "官方", "custom": "自定义"}
+      },
+      "enable_codecopsd": {
+        "name": "启用 CodecOPSD",
+        "tooltip": "使用内置参考编码节点，需要 codecopsd-codec 和支持 libx264 的 FFmpeg。"
+      },
+      "vlm_bf16": {
+        "name": "VLM BF16 加速",
+        "tooltip": "在支持 BF16 的设备上以 BF16 运行 Qwen3-VL，可独立于 CodecOPSD 启用。"
+      },
+      "disable_ref_cache": {
+        "name": "禁用参考编码缓存",
+        "tooltip": "每次运行都重新编码参考素材，便于对比耗时。保留素材加载缓存。"
+      },
       "sampling_mode": {
         "name": "采样模式",
         "tooltip": "single 单次采样效果最好；dual 使用原有两次独立采样；selflift 使用单条渐进分辨率调度；passthrough 直接输出第 0 个完整时间线参考视频，并保存下一段所需的上下文。",
@@ -1467,7 +1650,10 @@
         "tooltip": "dual 模式下用于计算二采目标分辨率。"
       },
       "upscale_model": { "name": "放大模型" },
-      "segment_start_number": { "name": "片段开始编号" },
+      "segment_start_number": {
+        "name": "片段开始编号",
+        "tooltip": "上下文(窗口)组使用起始片段的编号，组内子片段一并生成。"
+      },
       "segment_count": {
         "name": "片段最大数量",
         "tooltip": "从片段开始索引起处理的片段数。-1 表示处理剩余全部片段；仅 override 模式会在执行前删除开始索引及其后的旧片段和产物，new 模式会保留它们；超出时自动在末尾停止。"
@@ -1479,7 +1665,9 @@
     },
     "outputs": {
       "0": { "name": "项目名称" },
-      "1": { "name": "锁定音频" }
+      "1": { "name": "锁定音频" },
+      "2": { "name": "片段编号" },
+      "3": { "name": "片段数量" }
     }
   },
   "easy multitrackProjectVideoCombine": {
@@ -1490,12 +1678,47 @@
         "name": "项目名称",
         "tooltip": "连接多轨项目节点输出的项目名称。"
       },
-      "project_data": { "name": "项目数据" }
+      "project_data": { "name": "项目数据" },
+      "model_loader": {
+        "name": "模型加载器",
+        "tooltip": "可选的模型加载器。仅在项目包含需要正式 VAE 联合解码且未命中有效缓存的片段时按需加载。"
+      }
     },
     "outputs": {
       "0": { "name": "视频" },
       "1": { "name": "文件名前缀" }
     }
+  },
+  "easy getVideosFromProject": {
+    "display_name": "从项目获取视频",
+    "description": "读取指定片段选中的视频及对应的潜空间和条件。",
+    "inputs": {
+      "project_name": { "name": "项目名称" },
+      "segment_number": { "name": "片段编号" }
+    },
+    "outputs": {
+      "0": { "name": "视频" },
+      "1": { "name": "潜空间" },
+      "2": { "name": "条件" },
+      "3": { "name": "宽" },
+      "4": { "name": "高" },
+      "5": { "name": "帧数" }
+    }
+  },
+  "easy saveProjectVideos": {
+    "display_name": "保存视频到项目",
+    "description": "覆盖选中的视频或保存为新版本，保留其他版本。",
+    "inputs": {
+      "video": { "name": "视频" },
+      "latent": { "name": "潜空间", "tooltip": "保存为该版本的完整渲染潜空间。" },
+      "project_name": { "name": "项目名称" },
+      "segment_number": { "name": "片段编号" },
+      "project_save": {
+        "name": "保存方式",
+        "options": { "new": "新建", "override": "覆盖" }
+      }
+    },
+    "outputs": { "0": { "name": "项目名称" } }
   },
   "easy minimaxH3AudioLock": {
     "display_name": "简易 MiniMax H3 音频锁定",
@@ -1512,6 +1735,31 @@
       }
     },
     "outputs": { "0": { "name": "潜空间" } }
+  },
+  "easy MiniMaxH3MediaToRefs": {
+    "display_name": "媒体列表转 H3 RefMod 引用",
+    "description": "按先图像后视频的顺序打包引用，连接到 Create H3 RefMod 的 refs_bundle 输入。",
+    "inputs": {
+      "images": { "name": "图像列表" },
+      "videos": { "name": "视频列表", "tooltip": "每段视频的画面帧作为一项引用。" }
+    },
+    "outputs": {
+      "0": { "name": "引用列表" }
+    }
+  },
+  "easy MiniMaxSaveH3RefMods": {
+    "display_name": "保存 H3 RefMods 与缩略图",
+    "description": "保存独立的 H3 RefMod 文件和可选缩略图，或只接入图像来更新现有模型的缩略图。",
+    "inputs": {
+      "mods": { "name": "RefMods" },
+      "filename_prefix": { "name": "文件名 / 前缀", "tooltip": "接入 RefMods 时用作导出前缀，未接入时填写现有模型的文件名。" },
+      "subfolder": { "name": "子目录" },
+      "thumbnail": { "name": "缩略图", "tooltip": "用同一张图像作为每个独立 RefMod 的预览。" }
+    },
+    "outputs": {
+      "0": { "name": "RefMods" },
+      "1": { "name": "保存路径" }
+    }
   },
   "easy minimaxPromptOverride": {
     "display_name": "MiniMax 提示词覆盖",
@@ -1603,9 +1851,26 @@
         "name": "视频帧数",
         "tooltip": "24fps 下的视频帧数；会自动向上对齐到 MiniMax H3 的 17k+5 帧网格（124 帧约 5 秒；训练范围约为 124–362 帧，更长时长未经测试）。"
       },
+      "ref2va_mode": {
+        "name": "参考编码模式",
+        "tooltip": "自动模式仅在当前片段包含参考视频且 codecopsd-codec 可用时启用 CodecOPSD。官方模式始终使用原生 H3。自定义模式可单独设置参考编码选项。",
+        "options": {"auto": "自动", "native": "官方", "custom": "自定义"}
+      },
+      "enable_codecopsd": {
+        "name": "启用 CodecOPSD",
+        "tooltip": "使用内置参考编码节点，需要 codecopsd-codec 和支持 libx264 的 FFmpeg。"
+      },
+      "vlm_bf16": {
+        "name": "VLM BF16 加速",
+        "tooltip": "在支持 BF16 的设备上以 BF16 运行 Qwen3-VL，可独立于 CodecOPSD 启用。"
+      },
+      "disable_ref_cache": {
+        "name": "禁用参考编码缓存",
+        "tooltip": "每次运行都重新编码参考素材，便于对比耗时。保留素材加载缓存。"
+      },
       "ref_image_size": {
         "name": "参考图像尺寸",
-        "tooltip": "参考图像尺寸调整。“match”会将每张参考图像缩放（仅缩小，保持宽高比）至生成图像的像素区域；“max”的短边上限为 2048 像素（仅缩小，不放大），以实现最佳的身份保真度。参考词元会贯穿每个采样步骤，因此“max”的运行速度可能慢几倍。",
+        "tooltip": "匹配生成尺寸（Match）以生成画面像素数为上限，保持宽高比。最大参考尺寸（Max）将短边限制在 2048 像素内，保留更多主体细节。两种模式均仅缩小，宽高再对齐至 32 像素的倍数。参考图 Token 参与每步采样，大图可能显著增加显存占用和耗时。CodecOPSD 启用时接管此设置，短边自动调整至 1024–2048 像素。",
         "options": {
           "match": "匹配生成尺寸",
           "max": "最大参考尺寸"
@@ -1615,6 +1880,137 @@
     "outputs": {
       "0": { "name": "正向条件" },
       "1": { "name": "潜空间" }
+    }
+  },
+  "easy faceBeautify": {
+    "display_name": "面部美化",
+    "description": "嵌入式人像美化：瘦脸、五官调整、磨皮和肤色调节。可切换选图或连接的 IMAGE，每张图处理一张人脸；未检测到人脸时保留原图。",
+    "inputs": {
+      "preset": {
+        "name": "预设方案"
+      },
+      "image": {
+        "name": "图像"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图像"
+      },
+      "1": {
+        "name": "预设 JSON"
+      }
+    }
+  },
+  "easy faceBeautifyStatic": {
+    "display_name": "面部美化（静态版）",
+    "description": "使用 ComfyUI 原生数值控件调节面部、眼唇和肤色。可选 STRING 预设插槽仅覆盖预设中包含的参数和颜色，始终使用连接的 IMAGE。需连接到预览或保存节点执行。",
+    "inputs": {
+      "image": {
+        "name": "图像"
+      },
+      "slim_face": {
+        "name": "瘦脸"
+      },
+      "chin": {
+        "name": "下巴长短"
+      },
+      "eyes": {
+        "name": "眼睛大小"
+      },
+      "nose": {
+        "name": "鼻部收窄"
+      },
+      "mouth": {
+        "name": "嘴部大小"
+      },
+      "eye_bright": {
+        "name": "眼睛与牙齿美白"
+      },
+      "under_eye": {
+        "name": "眼下提亮"
+      },
+      "lip_tint": {
+        "name": "唇色强度"
+      },
+      "blush": {
+        "name": "腮红强度"
+      },
+      "smooth": {
+        "name": "磨皮"
+      },
+      "whiten": {
+        "name": "美白"
+      },
+      "brightness": {
+        "name": "亮度"
+      },
+      "warmth": {
+        "name": "暖色"
+      },
+      "lip_color": {
+        "name": "唇色",
+        "tooltip": "十六进制颜色，格式为 #RRGGBB。"
+      },
+      "blush_color": {
+        "name": "腮红颜色",
+        "tooltip": "十六进制颜色，格式为 #RRGGBB。"
+      },
+      "middle_face": {"name": "中庭长短"},
+      "lower_face": {"name": "下庭长短"},
+      "face_contour_smooth": {"name": "流畅脸"},
+      "jawline": {"name": "下颌线"},
+      "v_face": {"name": "V脸"},
+      "face_vertical": {"name": "面部上下"},
+      "face_horizontal": {"name": "面部左右"},
+      "face_rotation": {"name": "面部旋转"},
+      "eye_height": {"name": "眼高"},
+      "eye_width": {"name": "眼宽"},
+      "eye_vertical": {"name": "眼睛位置"},
+      "eye_distance": {"name": "眼距"},
+      "eye_tilt": {"name": "眼睛倾斜"},
+      "lower_eyelid": {"name": "眼睑下至"},
+      "iris_size": {"name": "虹膜大小"},
+      "inner_corner": {"name": "内眼角"},
+      "outer_corner": {"name": "外眼角"},
+      "eye_tail": {"name": "眼尾上扬"},
+      "nose_size": {"name": "鼻子大小"},
+      "nose_wings": {"name": "鼻翼"},
+      "nose_bridge": {"name": "鼻梁宽度"},
+      "nose_vertical": {"name": "鼻子位置"},
+      "nose_tip": {"name": "鼻尖大小"},
+      "nose_root": {"name": "山根宽度"},
+      "brow_thickness": {"name": "眉毛粗细"},
+      "brow_vertical": {"name": "眉毛位置"},
+      "brow_tilt": {"name": "眉毛倾斜"},
+      "brow_arch": {"name": "眉峰"},
+      "brow_distance": {"name": "眉间距"},
+      "brow_length": {"name": "眉毛长短"},
+      "mouth_width": {"name": "嘴巴宽度"},
+      "mouth_vertical": {"name": "嘴巴位置"},
+      "mouth_tilt": {"name": "嘴巴倾斜"},
+      "smile": {"name": "微笑"},
+      "m_lip": {"name": "M唇"},
+      "upper_lip": {"name": "丰上唇"},
+      "lower_lip": {"name": "丰下唇"},
+      "lip_thickness": {"name": "嘴唇厚度"},
+      "small_face": {"name": "小脸", "tooltip": "正值缩小或内收，负值放大或外扩。"},
+      "narrow_face": {"name": "窄脸", "tooltip": "正值缩小或内收，负值放大或外扩。"},
+      "temple_width": {"name": "太阳穴", "tooltip": "正值缩小或内收，负值放大或外扩。"},
+      "cheekbone_width": {"name": "颧骨", "tooltip": "正值缩小或内收，负值放大或外扩。"},
+      "jaw_width": {"name": "下颌", "tooltip": "正值缩小或内收，负值放大或外扩。"},
+      "pointed_chin": {"name": "尖下巴", "tooltip": "正值缩小或内收，负值放大或外扩。"},
+      "preset": {
+        "name": "预设覆盖"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图像"
+      },
+      "1": {
+        "name": "生效预设 JSON"
+      }
     }
   }
 }

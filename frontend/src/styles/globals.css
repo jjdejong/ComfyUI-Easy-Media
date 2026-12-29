@@ -1,11 +1,12 @@
 @config "../../tailwind.config.ts";
 @import "tailwindcss/theme";
 @import "tailwindcss/utilities";
+@import "maplibre-gl/dist/maplibre-gl.css";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 /*---break---
  */
-@custom-variant dark (&:is(.dark *));
+@custom-variant dark (&:where([data-easy-media-color-scheme="dark"], [data-easy-media-color-scheme="dark"] *));
 
 /**
  * Define CSS variables for light and dark themes, scoped under a custom class to avoid global conflicts.
@@ -25,12 +26,17 @@
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
+  --color-status-ready: var(--status-ready);
+  --color-status-active: var(--status-active);
+  --color-status-pending: var(--status-pending);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-highlight: var(--highlight);
+  --color-refmod: var(--refmod);
+  --color-refmod-foreground: var(--refmod-foreground);
   --color-prompt-semantic: var(--prompt-semantic);
   --color-prompt-dialogue: var(--prompt-dialogue);
   --color-panorama-axis-z: var(--panorama-axis-z);
@@ -100,9 +106,14 @@
     --muted-foreground: oklch(0.556 0 0);
     --accent: oklch(0.97 0 0);
     --accent-foreground: oklch(0.205 0 0);
+    --status-ready: oklch(0.43 0.13 155);
+    --status-active: oklch(0.43 0.14 255);
+    --status-pending: oklch(0.43 0.13 70);
     --destructive: oklch(0.577 0.245 27.325);
     --destructive-foreground: oklch(0.985 0 0);
     --highlight: oklch(73.286% 0.16689 115.634);
+    --refmod: oklch(47% 0.18 300);
+    --refmod-foreground: oklch(98% 0.02 300);
     --prompt-semantic: oklch(0.62 0.19 48);
     --prompt-dialogue: #cf3976;
     --panorama-axis-z: oklch(0.58 0.2 255);
@@ -143,8 +154,8 @@
     }
   }
 
-  /* Dark theme - active when body has dark-theme class */
-  .dark-theme .__CUSTOM_NODE_CLASS__{
+  /* Synced from the host color-scheme, with legacy theme-class fallback. */
+  [data-easy-media-color-scheme="dark"] .__CUSTOM_NODE_CLASS__{
     --checker-a: oklch(0.145 0 0);
     --checker-b: oklch(0.205 0 0);
     --background: oklch(0.145 0 0);
@@ -161,6 +172,9 @@
     --muted-foreground: oklch(0.708 0 0);
     --accent: oklch(0.269 0 0);
     --accent-foreground: oklch(0.985 0 0);
+    --status-ready: oklch(0.81 0.13 155);
+    --status-active: oklch(0.81 0.14 255);
+    --status-pending: oklch(0.81 0.13 70);
     --destructive: oklch(0.704 0.191 22.216);
     --destructive-foreground: oklch(0.985 0 0);
     --prompt-semantic: oklch(0.78 0.17 65);
@@ -190,6 +204,8 @@
     --input: oklch(1 0 0 / 15%);
     --ring: oklch(0.556 0 0);
     --highlight: oklch(96.109% 0.18336 113.683);
+    --refmod: oklch(65% 0.17 300);
+    --refmod-foreground: oklch(19% 0.06 300);
   }
 }
 
@@ -239,6 +255,20 @@
     container-type: inline-size;
   }
 
+  .__CUSTOM_NODE_CLASS__ .task-image-grid {
+    --reference-columns: 2;
+    --reference-gap: calc(var(--spacing) * 2);
+    gap: var(--reference-gap);
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, max(
+      6.5rem,
+      calc((100% + var(--reference-gap)) / var(--reference-columns) - var(--reference-gap))
+    )), 1fr));
+  }
+
+  .__CUSTOM_NODE_CLASS__ .task-image-grid[data-max-columns="3"] {
+    --reference-columns: 3;
+  }
+
   @container (max-width: 40rem) {
     .__CUSTOM_NODE_CLASS__ .task-segment-editor .task-image-drop-zone {
       aspect-ratio: auto;
@@ -252,9 +282,6 @@
       padding-inline: 0.5rem;
     }
 
-    .__CUSTOM_NODE_CLASS__ .task-segment-editor .task-image-grid {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 }
 

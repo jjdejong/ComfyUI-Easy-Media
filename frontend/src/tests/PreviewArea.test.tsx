@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PreviewArea } from '@/components/widgets/multitrack/PreviewArea'
 import type { SelectedMultiTrackSegment } from '@/lib/multitrack-utils'
+import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 import type { TrackData } from '@/types/multitrack'
 
 vi.mock('@/lib/video-utils', () => ({
@@ -9,9 +10,21 @@ vi.mock('@/lib/video-utils', () => ({
 }))
 
 vi.mock('@/components/widgets/mediaSelector/MediaSelector', () => ({
-  MediaSelector: ({ onChange }: { onChange: (value: string, source?: 'input' | 'output' | 'local') => void }) => (
-    <button type="button" onClick={() => onChange('picked.png', 'input')}>
-      mock select image
+  MediaSelector: ({ mediaType, onChange, value, defaultTab, allowMultipleSelection }: {
+    mediaType?: string
+    value: string
+    defaultTab?: string
+    allowMultipleSelection?: boolean
+    onChange: (value: string, source?: 'input' | 'output' | 'local') => void
+  }) => (
+    <button
+      type="button"
+      data-value={value}
+      data-tab={defaultTab}
+      data-multiple={String(allowMultipleSelection === true)}
+      onClick={() => mediaType === 'mod' ? onChange('people/subject.safetensors') : onChange('picked.png', 'input')}
+    >
+      {mediaType === 'mod' ? 'mock select mod' : 'mock select image'}
     </button>
   ),
 }))
@@ -103,7 +116,61 @@ function addActiveTaskTrack(data: TrackData): void {
 }
 
 describe('PreviewArea', () => {
+  it('lets unlocked MiniMax clip FPS follow output or override it down to 1', () => {
+    const { data, selectedSegment } = trackData()
+    const onSelectedSegmentContentChange = vi.fn()
+    const props = {
+      selectedSegment, currentTime: 0, isPlaying: false,
+      node: { widgets: [{ name: 'format', value: 'MiniMax' }] },
+      onGlobalSettingsChange: vi.fn(), onSelectedSegmentContentChange,
+      onSelectedSegmentDurationChange: vi.fn(),
+    }
+    const { rerender } = render(<PreviewArea {...props} data={data} />)
+    fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
+    expect(screen.getByRole('slider', { name: 'Output FPS' })).toBeTruthy()
+    const reference = screen.getByRole('spinbutton', { name: 'Clip FPS' }) as HTMLInputElement
+    expect(reference.value).toBe('24')
+    const interval = screen.getByRole('spinbutton', { name: 'Select every Nth frame' }) as HTMLInputElement
+    expect(interval.value).toBe('1')
+    fireEvent.blur(reference)
+    expect(onSelectedSegmentContentChange).not.toHaveBeenCalled()
+    rerender(<PreviewArea {...props} data={{ ...data, frame_rate: 30 }} />)
+    expect(reference.value).toBe('30')
+    fireEvent.change(reference, { target: { value: '1' } })
+    fireEvent.blur(reference)
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: 1 })
+    fireEvent.change(interval, { target: { value: '3' } })
+    fireEvent.blur(interval)
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_interval: 3 })
+    const segment = { ...selectedSegment.segment, content: { ...selectedSegment.segment.content, reference_fps: 1 } }
+    const overrideProps = { ...props, selectedSegment: { ...selectedSegment, segment } }
+    const track = { ...data.tracks[0], segments: [segment] }
+    rerender(<PreviewArea {...overrideProps} data={{ ...data, frame_rate: 25, tracks: [track] }} />)
+    expect(reference.value).toBe('1')
+    fireEvent.click(screen.getByRole('button', { name: 'Follow output FPS' }))
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: undefined })
+    rerender(<PreviewArea {...overrideProps} data={{ ...data, tracks: [{ ...track, audio_locked: true }] }} />)
+    expect(screen.queryByRole('spinbutton', { name: 'Clip FPS' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: 'Select every Nth frame' })).toBeNull()
+  })
+
+  it('routes floating audio lock changes to the selected track', () => {
+    const { data, selectedSegment } = trackData()
+    data.tracks[0].audio_locked = true
+    const onTrackAudioSettingsChange = vi.fn()
+    const onSelectedSegmentContentChange = vi.fn()
+    render(<PreviewArea data={data} selectedSegment={selectedSegment} currentTime={0} isPlaying={false} node={{ widgets: [] }}
+      onGlobalSettingsChange={vi.fn()} onSelectedSegmentContentChange={onSelectedSegmentContentChange}
+      onSelectedSegmentDurationChange={vi.fn()} onTrackAudioSettingsChange={onTrackAudioSettingsChange} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Audio settings' }))
+    expect(screen.getByRole('switch', { name: 'Lock audio' }).getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(screen.getByRole('switch', { name: 'Lock audio' }))
+    expect(onTrackAudioSettingsChange).toHaveBeenLastCalledWith('video-track', { audio_locked: false })
+    expect(onSelectedSegmentContentChange).not.toHaveBeenCalled()
+  })
+
   beforeEach(() => {
+    vi.stubGlobal('PointerEvent', MouseEvent)
     vi.useFakeTimers()
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
     vi.stubGlobal('ResizeObserver', class {
@@ -450,6 +517,41 @@ describe('PreviewArea', () => {
     })
 
     expect(previewFrame.style.aspectRatio).toBe('576 / 1024')
+  })
+
+  it('keeps secondary video previews at source aspect when resolution and selection change', async () => {
+    const { data, selectedSegment } = trackData()
+    const second = {
+      ...selectedSegment.segment,
+      id: 'second-clip',
+      content: { ...selectedSegment.segment.content, file_path: 'clips/portrait.mp4' },
+    }
+    data.tracks.push({ ...data.tracks[0], id: 'second', name: 'Video 2', segments: [second] })
+    const width = { name: 'resolution.width', value: 960 }
+    const props = {
+      data, currentTime: 0, isPlaying: false,
+      node: { widgets: [
+        { name: 'resolution', value: 'width x height (custom)' },
+        { name: 'resolution.resize_method', value: 'crop' },
+        width, { name: 'resolution.height', value: 544 },
+      ] },
+      onGlobalSettingsChange: vi.fn(), onSelectedSegmentContentChange: vi.fn(),
+      onSelectedSegmentDurationChange: vi.fn(),
+    }
+    vi.mocked(loadBrowserVideoMetadata).mockResolvedValueOnce({ width: 720, height: 1280, duration: 2 })
+    const { rerender } = render(<PreviewArea {...props}
+      selectedSegment={{ trackId: 'second', trackType: 'video', segment: second }} />)
+    await act(async () => {})
+    expect(loadBrowserVideoMetadata).toHaveBeenLastCalledWith(expect.stringContaining('portrait.mp4'))
+    const stage = screen.getByTestId('multitrack-video-stage')
+    expect(stage.style.aspectRatio).toBe('720 / 1280')
+    expect(screen.getByTestId('multitrack-video-preview').style.objectFit).toBe('contain')
+    width.value = 1280
+    act(() => { vi.advanceTimersByTime(300) })
+    expect(stage.style.aspectRatio).toBe('720 / 1280')
+    rerender(<PreviewArea {...props} selectedSegment={selectedSegment} />)
+    expect(stage.style.aspectRatio).toBe('1280 / 544')
+    expect(screen.getByTestId('multitrack-video-preview').style.objectFit).toBe('cover')
   })
 
   it('shows the megapixel resolution badge only when no segment is selected', () => {
@@ -875,6 +977,10 @@ describe('PreviewArea', () => {
     expect(imageArea.className).toContain('w-20')
     expect(imageArea.parentElement?.className).toContain('w-fit')
     expect(screen.getByTestId('multitrack-video-stage').parentElement?.className).toContain('h-full')
+    const addSlot = within(screen.getByTestId('task-preview-add-image'))
+    expect(addSlot.queryByText('Add reference')).toBeNull()
+    expect(addSlot.getByRole('button', { name: 'Add Image' })).toBeTruthy()
+    expect(addSlot.getByRole('button', { name: 'Add Mod' })).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: 'Enlarge task images' }))
 
@@ -1008,6 +1114,42 @@ describe('PreviewArea', () => {
     expect(onTrackSegmentsContentChange).not.toHaveBeenCalled()
   })
 
+  it.each([false, true])('opens single-image replacement from the preview (with video: %s)', async (withVideo) => {
+    vi.useRealTimers()
+    const { data } = trackData()
+    if (withVideo) data.tracks[0].segments[0].end_frame = 48
+    addActiveTaskTrack(data)
+    const task = data.tracks[0].segments[1]
+    const images = task.content.images ?? []
+    images[0].source_type = 'output'
+    const onTrackSegmentsContentChange = vi.fn()
+    render(
+      <PreviewArea
+        data={data}
+        currentTime={36}
+        selectedSegment={null}
+        isPlaying={false}
+        node={{ widgets: [] }}
+        onGlobalSettingsChange={vi.fn()}
+        onSelectedSegmentContentChange={vi.fn()}
+        onTrackSegmentsContentChange={onTrackSegmentsContentChange}
+        onSelectedSegmentDurationChange={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'first.png' }), { detail: 1 })
+    const selector = await screen.findByRole('button', { name: 'mock select image' })
+    expect(selector.dataset.value).toBe('tasks/first.png')
+    expect(selector.dataset.tab).toBe('outputs')
+    expect(selector.dataset.multiple).toBe('false')
+    fireEvent.click(selector)
+    expect(onTrackSegmentsContentChange).toHaveBeenCalledWith([{
+      segmentId: task.id,
+      patch: { images: [expect.objectContaining({ id: 'first', file_path: 'picked.png' }), images[1]] },
+    }])
+    expect(screen.queryByRole('button', { name: 'mock select image' })).toBeNull()
+  })
+
   it('deletes an active task image from the global preview', () => {
     const { data } = trackData()
     addActiveTaskTrack(data)
@@ -1137,7 +1279,7 @@ describe('PreviewArea', () => {
       />,
     )
 
-    fireEvent.click(screen.getByTestId('task-preview-add-image'))
+    fireEvent.click(within(screen.getByTestId('task-preview-add-image')).getByRole('button', { name: 'Add Image' }))
     fireEvent.click(await screen.findByRole('button', { name: 'mock select image' }))
 
     expect(onTrackSegmentsContentChange).toHaveBeenCalledWith([{
@@ -1187,7 +1329,12 @@ describe('PreviewArea', () => {
     )
 
     expect(screen.getByTestId('task-preview-images').className).toContain('flex-wrap')
-    fireEvent.click(screen.getByTestId('task-preview-empty-add-image'))
+    const addCard = screen.getByTestId('task-preview-empty-add-image')
+    expect(addCard.className).toContain('text-image-tile-foreground')
+    const addSlot = within(addCard)
+    expect(addSlot.getByText('Add reference').className).toContain('text-muted-foreground')
+    expect(addSlot.getByRole('button', { name: 'Add Mod' })).toBeTruthy()
+    fireEvent.click(addSlot.getByRole('button', { name: 'Add Image' }))
     fireEvent.click(await screen.findByRole('button', { name: 'mock select image' }))
 
     expect(onTrackSegmentsContentChange).toHaveBeenCalledWith([{
@@ -1197,6 +1344,67 @@ describe('PreviewArea', () => {
           expect.objectContaining({ source_type: 'input', file_path: 'picked.png', file_name: 'picked.png' }),
         ],
       },
+    }])
+  })
+
+  it('adds and replaces mods on the playhead task without selecting a segment', async () => {
+    vi.useRealTimers()
+    const { data } = trackData()
+    addActiveTaskTrack(data)
+    const task = data.tracks[0].segments[1]
+    task.content.mods = [{ id: 'existing', file_path: 'existing.safetensors' }]
+    const onTrackSegmentsContentChange = vi.fn()
+
+    render(
+      <PreviewArea
+        data={data}
+        currentTime={36}
+        selectedSegment={null}
+        isPlaying={false}
+        node={{ widgets: [] }}
+        onGlobalSettingsChange={vi.fn()}
+        onSelectedSegmentContentChange={vi.fn()}
+        onTrackSegmentsContentChange={onTrackSegmentsContentChange}
+        onSelectedSegmentDurationChange={vi.fn()}
+      />,
+    )
+
+    const referenceList = screen.getByTestId('task-preview-images')
+    const addItem = screen.getByTestId('task-preview-add-image')
+    expect(addItem.className).toContain('text-image-tile-foreground')
+    expect(referenceList.firstElementChild).toBe(screen.getByTestId('task-mod-existing'))
+    expect(screen.getByTestId('task-mod-index-existing').textContent).toBe('mod1')
+    expect(referenceList.lastElementChild).toBe(addItem)
+    const muteMod = within(screen.getByTestId('task-mod-existing')).getByRole('button', { name: 'Disable mod' })
+    const muteImage = screen.getByTestId('task-preview-image-muted-first')
+    expect(muteMod.textContent).toBe('M')
+    expect(muteMod.className).toBe(muteImage.className)
+    expect(muteMod.getAttribute('style')).toBe(muteImage.getAttribute('style'))
+    const modControls = screen.getByTestId('task-mod-actions-existing')
+    for (const button of within(modControls).getAllByRole('button')) {
+      expect(button.className).toContain('rounded-sm')
+      expect(button.getAttribute('style')).toContain('width: 18px')
+      expect(button.getAttribute('style')).toContain('height: 18px')
+    }
+    expect(within(addItem).getByRole('button', { name: 'Add Image' })).toBeTruthy()
+    fireEvent.click(within(addItem).getByRole('button', { name: 'Add Mod' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'mock select mod' }))
+
+    expect(onTrackSegmentsContentChange).toHaveBeenCalledWith([{
+      segmentId: task.id,
+      patch: {
+        mods: [
+          { id: 'existing', file_path: 'existing.safetensors' },
+          expect.objectContaining({ file_path: 'people/subject.safetensors' }),
+        ],
+      },
+    }])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Replace mod existing' }), { detail: 1 })
+    fireEvent.click(await screen.findByRole('button', { name: 'mock select mod' }))
+    expect(onTrackSegmentsContentChange).toHaveBeenLastCalledWith([{
+      segmentId: task.id,
+      patch: { mods: [{ id: 'existing', file_path: 'people/subject.safetensors' }] },
     }])
   })
 

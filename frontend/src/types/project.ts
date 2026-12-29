@@ -1,4 +1,4 @@
-export type ProjectContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap'
+export type ProjectContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap' | 'context_window'
 
 export interface ProjectVideoFile {
   file_path: string
@@ -6,6 +6,7 @@ export interface ProjectVideoFile {
   media_revision?: string
   source_frame_count: number
   continuity_mode?: ProjectContinuityMode
+  joint_decode?: boolean
 }
 
 export interface ProjectClip {
@@ -18,6 +19,7 @@ export interface ProjectClip {
   source_end_frame: number
   source_frame_count: number
   continuity_mode: ProjectContinuityMode
+  joint_decode?: boolean
   enabled: boolean
   video_files?: ProjectVideoFile[]
 }

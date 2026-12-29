@@ -50,9 +50,11 @@ def h3_encoder_signature(
     vae: Any,
     audio_vae: Any | None,
     model: Any | None = None,
+    reference_encoder: str = "native",
 ) -> str:
     """Return a process-local signature for the H3 model and encoders."""
     components = (
+        reference_encoder,
         _runtime_component_token(model),
         _runtime_component_token(clip),
         _runtime_component_token(vae),
@@ -60,6 +62,15 @@ def h3_encoder_signature(
     )
     payload = json.dumps(components, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def h3_conditioning_entry_signature(
+    encoder_signature: str, prompt: str, generation_frames: int | None = None
+) -> str:
+    """Key a segment's conditioning to its prompt and optional generation span."""
+    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    signature = f"{encoder_signature}:{prompt_hash}"
+    return signature if generation_frames is None else f"{signature}:{int(generation_frames)}"
 
 
 def h3_conditioning_cache_path(cache_dir: Path, segment_index: int) -> Path:
@@ -470,6 +481,12 @@ def _pack_value(
     category: str = "conditioning",
 ) -> dict[str, Any]:
     if isinstance(value, torch.Tensor):
+        # CodecOPSD shares one text-row mask across references. Safetensors
+        # cannot store the same buffer under more than one key.
+        if path.endswith(".codecopsd.text_rows"):
+            for existing_name, tensor in tensors.items():
+                if tensor is value:
+                    return {"kind": "tensor", "name": existing_name}
         name = path
         if name in tensors:
             raise ValueError(f"Duplicate H3 conditioning tensor path: {name}")
@@ -726,3 +743,26 @@ def _parse_cache_metadata(metadata: Any) -> dict[str, Any]:
     if not isinstance(parsed.get("scope_token"), str):
         raise ValueError("H3 conditioning cache pool scope is missing")
     return parsed
+
+
+def save_project_conditioning(conditioning: Any, path: Path) -> None:
+    """Write project conditioning independently of the temporary encoder cache."""
+    from safetensors.torch import save_file
+
+    _validate_h3_conditioning(conditioning)
+    tensors: dict[str, torch.Tensor] = {}
+    structure = _pack_value(conditioning, "conditioning", tensors)
+    save_file(
+        {key: value.detach().to("cpu", copy=True).contiguous() for key, value in tensors.items()},
+        str(path), metadata={"conditioning": json.dumps(structure, allow_nan=False)},
+    )
+
+
+def load_project_conditioning(path: Path) -> list[Any]:
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as handle:
+        structure = json.loads(handle.metadata()["conditioning"])
+        conditioning = _unpack_value(structure, {key: handle.get_tensor(key) for key in handle.keys()})
+    _validate_h3_conditioning(conditioning)
+    return conditioning

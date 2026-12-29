@@ -3,6 +3,7 @@ import inspect
 import io as stdlib_io
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -40,6 +41,12 @@ class _DynamicCombo(_PortType):
 
 class _CustomType(_PortType):
     pass
+
+
+class _MultiType:
+    @staticmethod
+    def Input(port, types):
+        return port
 
 
 class _NodeOutput:
@@ -182,6 +189,7 @@ def _load_basic_module():
         LatentUpscaleModel=_PortType,
         Mask=_PortType,
         Model=_PortType,
+        MultiType=_MultiType,
         NodeOutput=_NodeOutput,
         Schema=_Schema,
         String=_PortType,
@@ -221,7 +229,8 @@ def _load_basic_module():
     nodes_package = types.ModuleType("easy_media.nodes")
     nodes_package.__path__ = []
     utils_module = types.ModuleType("easy_media.utils")
-    utils_module.__path__ = []
+    utils_module.__path__ = [str(Path(__file__).parents[1] / "utils")]
+    utils_module.unload_comfyui_models = lambda: None
     utils_module.FFMPEG_RESIZE_METHODS = frozenset({
         "stretch", "resize", "pad", "pad (white)", "crop",
     })
@@ -295,6 +304,8 @@ def _load_basic_module():
     utils_module.video_data_uris = lambda values: []
     utils_module.video_frame_data_uris = lambda values, **kwargs: []
     utils_module.LLAMACPP_MODEL = "llama.cpp (本地)"
+    utils_module.OPENAI_COMPATIBLE_MODEL = "openai_compatible (local)"
+    utils_module.OPENAI_LOCAL_DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
     utils_module.MINIMAX_MODEL = "h3-context-ir (海螺官方)"
     utils_module.PROMPT_ENHANCER_MODELS = [
         utils_module.MINIMAX_MODEL,
@@ -303,6 +314,7 @@ def _load_basic_module():
         "doubao (RunningHub)",
         "glm (RunningHub)",
         utils_module.LLAMACPP_MODEL,
+        utils_module.OPENAI_COMPATIBLE_MODEL,
     ]
     utils_module.PROMPT_ENHANCER_MAX_TOKENS = {
         "doubao (火山引擎)": (4096, 131072),
@@ -743,6 +755,141 @@ def test_multitrack_editor_includes_selected_dimensions_in_tracks_info():
     assert tracks_info["height"] == 720
 
 
+@pytest.mark.parametrize("video_mode", ["none", "eager", "deferred"])
+def test_multitrack_editor_publishes_refmod_prompts_in_tracks_info(monkeypatch, video_mode):
+    module = _load_basic_module()
+
+    class Loader:
+        def load(self, mod_1):
+            return ([(mod_1, 1.0)], "")
+
+    monkeypatch.setitem(module.comfy_nodes.NODE_CLASS_MAPPINGS, "MiniMaxH3RefModsLoader", Loader)
+    content = {
+        "task_mode": "ref",
+        "user_prompt": "@图片1 <Picture 3>",
+        "user_prompt_b": "<Picture 2> <Video 1>",
+        "user_prompt_variant": "b",
+        "mods": [
+            {"file_path": "first.safetensors"},
+            {"file_path": "second.safetensors"},
+            {"file_path": "disabled.safetensors", "muted": True},
+        ],
+    }
+    tracks = [{"type": "task", "segments": [
+        {"start_frame": 0, "end_frame": 24, "content": content},
+        {"start_frame": 24, "end_frame": 48, "content": {"text": "<Picture 1>"}},
+    ]}]
+    inputs = {}
+    video_reads = []
+    with_video = video_mode != "none"
+    if with_video:
+        video = _FakeVideo(_VideoComponents(torch.zeros(24, 2, 2, 3), None, Fraction(24)))
+        monkeypatch.setattr(module, "_resize_multitrack_video", lambda source, *args: source)
+        monkeypatch.setattr(module, "_merge_video_track", lambda segments, *args, **kwargs: segments[0][1])
+        if video_mode == "eager":
+            source = {"source_type": "slot", "slot_name": "video1"}
+            inputs["video"] = [[video]]
+        else:
+            source = {"source_type": "input", "file_path": "reference.mp4"}
+
+            def resolve_video(item, slots):
+                video_reads.append(item["file_path"])
+                return video
+
+            monkeypatch.setattr(module, "_resolve_multitrack_video", resolve_video)
+        tracks.append({"type": "video", "segments": [{
+            "start_frame": 0, "end_frame": 24,
+            "content": {"media_type": "video", **source},
+        }]})
+
+    info = module.MultiTrackEditor.execute(
+        {"resolution": "1280 x 720 (16:9)"}, "MiniMax", {"tracks": tracks}, **inputs,
+    )[0]
+    first, second = (segment["content"] for segment in info["tracks"][0]["segments"])
+    assert first["user_prompt"] == "<Video 1> <Picture 1>"
+    expected_b = "<Video 2> <Video 3>" if with_video else "<Video 2> <Video 1>"
+    assert first["user_prompt_b"] == expected_b
+    assert second["text"] == "<Picture 1>"
+    assert content["user_prompt"] == "@图片1 <Picture 3>"
+    assert content["user_prompt_b"] == "<Picture 2> <Video 1>"
+    assert video_reads == []
+
+    output = module.MultiTrackTaskOutput.execute(info, task_index=0, prompt_format="default")
+    assert output[1] == expected_b
+    if video_mode == "deferred":
+        assert video_reads == ["reference.mp4"]
+    if with_video:
+        # The project may render this segment without the video track.
+        info["_refmod_context"] = {"names": ["first", "second"], "use_track_video": False}
+        output = module.MultiTrackTaskOutput.execute(info, task_index=0, prompt_format="default")
+        assert output[1] == "<Video 2> <Video 1>"
+
+
+def test_multitrack_refmod_fingerprint_tracks_file_versions(monkeypatch, tmp_path):
+    module = _load_basic_module()
+    model = tmp_path / "subject.safetensors"
+    model.write_bytes(b"version 1")
+
+    class Loader:
+        @classmethod
+        def IS_CHANGED(cls, mod_1):
+            assert mod_1 == "subject"
+            stat = model.stat()
+            return ((stat.st_size, stat.st_mtime_ns),)
+
+    monkeypatch.setitem(module.comfy_nodes.NODE_CLASS_MAPPINGS, "MiniMaxH3RefModsLoader", Loader)
+    info = {
+        "tracks": [{"type": "task", "segments": [
+            {"content": {"mods": [{"file_path": model.name}]}},
+        ]}],
+    }
+    editor = module.MultiTrackEditor
+    output = module.MultiTrackTaskOutput
+    before = editor.fingerprint_inputs(track_data=[json.dumps(info)])
+    assert output.fingerprint_inputs(tracks_info=[info]) == before
+    assert output.fingerprint_inputs(tracks_info=(None,)) == ()
+    assert editor.fingerprint_inputs(track_data=[info], prompt_override=["new prompt"]) == ()
+
+    model.write_bytes(b"second version")
+    after = editor.fingerprint_inputs(track_data=[info])
+    assert after != before
+    assert output.fingerprint_inputs(tracks_info=[info]) == after
+
+
+def test_multitrack_task_output_uses_separate_mod_limits_for_timeline_segments(monkeypatch):
+    module = _load_basic_module()
+    loads = []
+
+    class Loader:
+        def load(self, mod_1):
+            loads.append(mod_1)
+            return ([(mod_1, 1.0)], "")
+
+    monkeypatch.setitem(module.comfy_nodes.NODE_CLASS_MAPPINGS, "MiniMaxH3RefModsLoader", Loader)
+    names = [f"mod-{index}" for index in range(13)]
+    groups = [names[:9], names[7:]]
+    info = {
+        "format": "MiniMax", "width": 64, "height": 64, "frame_rate": 24, "total_length": 48,
+        "tracks": [{"type": "task", "segments": [
+            {
+                "start_frame": index * 24,
+                "end_frame": (index + 1) * 24,
+                "content": {"mods": [{"file_path": f"{name}.safetensors"} for name in group]},
+            }
+            for index, group in enumerate(groups)
+        ]}],
+    }
+    task_output = module.MultiTrackTaskOutput
+    assert task_output.execute(info, task_index=0, prompt_format="default").values[9] == [
+        (name, 1.0) for name in names[:8]
+    ]
+    loads.clear()
+    assert task_output.execute(info, task_index=-1, prompt_format="default").values[9] == [
+        (name, 1.0) for name in names
+    ]
+    assert loads == names
+
+
 def test_multitrack_editor_calculates_megapixel_dimensions_on_the_format_grid():
     module = _load_basic_module()
 
@@ -1073,6 +1220,96 @@ def test_multitrack_editor_uses_first_video_for_auto_and_rebuilds_all_videos():
     assert first_video.components_calls == 1
     assert _InputImpl.rebuilt_components[0].frame_rate == Fraction(25)
     assert _ProgressBar.instances[-1].current == _ProgressBar.instances[-1].total
+
+
+def _record_video_resizes(module):
+    resize_calls = []
+
+    def resize(images, width, height, method):
+        resize_calls.append((width, height, method))
+        return torch.zeros(images.shape[0], height, width, 3)
+
+    module._multitrack_module.resize_image = resize
+    return resize_calls
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_only_primary_video_track_uses_configured_resolution(eager):
+    module = _load_basic_module()
+    resize_calls = _record_video_resizes(module)
+    sources = [
+        _FakeVideo(_VideoComponents(torch.ones(4, h, w, 3), None, Fraction(2)))
+        for w, h in [(8, 6), (6, 10), (12, 4)]
+    ]
+    module._resolve_multitrack_video = lambda content, _: sources[int(content["file_path"][0])]
+    tracks = [{"type": "task", "segments": [{"start_frame": 0, "end_frame": 4, "content": {}}]}]
+    for index in range(len(sources)):
+        tracks.append({"type": "video", "segments": [{
+            "start_frame": 0, "end_frame": 4,
+            "content": {"media_type": "video", "source_type": "input", "file_path": f"{index}.mp4"},
+        }]})
+    info, _, _, videos = module._build_tracks_info_and_media_outputs(
+        {"tracks": tracks, "frame_rate": 2}, None, None, None,
+        {"resolution": "4 x 4", "resize_method": "crop"}, "None", materialize_media=eager,
+    )
+    assert (info["width"], info["height"]) == (4, 4)
+    if not eager:
+        videos = module.MultiTrackTaskOutput.execute(info, task_index=0).values[6]
+    assert [video.get_dimensions() for video in videos] == [(4, 4), (6, 10), (12, 4)]
+    assert resize_calls == [(4, 4, "crop")]
+    assert torch.equal(videos[1].get_components().images, sources[1].components.images)
+
+
+def test_secondary_track_pads_mixed_slots_to_its_own_first_clip():
+    module = _load_basic_module()
+    resize_calls = _record_video_resizes(module)
+    sources = [
+        _FakeVideo(_VideoComponents(torch.ones(2, h, w, 3), None, Fraction(2)))
+        for w, h in [(6, 10), (12, 4)]
+    ]
+    data = {"frame_rate": 2, "tracks": [
+        {"type": "video", "segments": []},
+        {"type": "video", "segments": [
+            {"start_frame": 2 * i, "end_frame": 2 * i + 2,
+             "content": {"media_type": "video", "source_type": "slot", "slot_name": f"video{i + 1}"}}
+            for i in range(2)
+        ]},
+    ]}
+    info, _, _, videos = module.MultiTrackEditor.execute(
+        {"resolution": "auto", "resize_method": "crop"}, "MiniMax", data, video=sources,
+    ).values
+    assert (info["width"], info["height"]) == (544, 960)
+    assert videos[0].get_dimensions() == (6, 10)
+    assert resize_calls == [(6, 10, "pad")]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_secondary_reference_keeps_source_size_with_empty_primary(shared, sampled):
+    module = _load_basic_module()
+    project = sys.modules["easy_media.utils.h3_project"]
+    source = _FakeVideo(_VideoComponents(torch.ones(8, 6, 10, 3), None, Fraction(4)))
+    project._resolve_multitrack_video = module._resolve_multitrack_video = lambda *_: source
+    content = {
+        "media_type": "video", "source_type": "input", "file_path": "reference.mp4",
+        "shared_reference": shared,
+    }
+    if sampled:
+        content["reference_fps"] = 2
+    data = {"frame_rate": 4, "tracks": [
+        {"type": "task", "segments": [{"start_frame": 0, "end_frame": 8, "content": {}}]},
+        {"type": "video", "segments": []},
+        {"type": "video", "segments": [{"start_frame": 0, "end_frame": 8, "content": content}]},
+    ]}
+    info = module.MultiTrackEditor.execute({"resolution": "auto"}, "MiniMax", data).values[0]
+    assert (info["width"], info["height"]) == (544, 960)
+    reference = module.MultiTrackTaskOutput.execute(info, task_index=0).values[6][0]
+    assert reference.get_dimensions() == (10, 6)
+    assert reference.get_components().frame_rate == (2 if sampled else 4)
+    if shared:
+        shared_video = project.prepare_multitrack_project_media(info)[3][0]
+        assert shared_video.get_dimensions() == (10, 6)
+        assert shared_video.get_components().frame_rate == (2 if sampled else 4)
 
 
 def test_multitrack_editor_scales_shortest_and_longest_from_first_video():
@@ -2072,6 +2309,179 @@ def test_paused_multitrack_preview_uses_output_frame_sampling(tmp_path, monkeypa
     assert sampled[14, 8, 8, 2] > sampled[14, 8, 8, 0]
 
 
+@pytest.mark.parametrize(("format_name", "locked", "reference_fps", "interval", "step", "clip_start"), [
+    ("MiniMax", False, 1, None, 24, 0),
+    ("MiniMax", False, 4, 3, 18, 0),
+    ("MiniMax", False, 4, 3, 18, 12),
+    ("MiniMax", False, None, 3, 3, 0),
+    ("MiniMax", True, 1, 3, 1, 0),
+    ("MiniMax", False, None, None, 1, 0),
+    ("None", False, 1, 3, 1, 0),
+])
+def test_reference_video_sampling_on_a_cropped_task(
+    format_name, locked, reference_fps, interval, step, clip_start,
+):
+    module = _load_basic_module()
+    frames = torch.arange(144.0).reshape(-1, 1, 1, 1).expand(-1, 32, 32, 3)
+    source_video = _FakeVideo(_VideoComponents(frames, None, Fraction(24)))
+    module._resolve_multitrack_video = lambda *_args: source_video
+    content = {"media_type": "video", "source_type": "input", "file_path": "sample.mp4"}
+    if reference_fps is not None:
+        content["reference_fps"] = reference_fps
+    if interval is not None:
+        content["reference_interval"] = interval
+    data = {
+        "frame_rate": 24, "total_length": 144,
+        "tracks": [
+            {"type": "task", "segments": [
+                {"start_frame": 0, "end_frame": 12, "content": {"images": []}},
+                {"start_frame": 12, "end_frame": 144, "content": {"images": []}},
+            ]},
+            {"type": "video", "audio_locked": locked, "segments": [
+                {"start_frame": clip_start, "end_frame": 144, "origin_start_frame": 0, "content": content},
+            ]},
+        ],
+    }
+    info = module.MultiTrackEditor.execute(
+        {"resolution": "32 x 32 (1:1)", "resize_method": "stretch"},
+        format_name, json.dumps(data),
+    ).values[0]
+    assert info["tracks"][1]["segments"][0]["content"].get("reference_fps") == reference_fps
+    assert info["tracks"][1]["segments"][0]["content"].get("reference_interval") == interval
+    result = module.MultiTrackTaskOutput.execute(info, task_index=1)
+    video = result.values[6][0]
+    output = video.get_components()
+    sampled = step > 1
+    playback_fps = (reference_fps or 24) if sampled else 24
+    assert output.frame_rate == Fraction(playback_fps)
+    first = clip_start + (math.ceil(max(0, 12 - clip_start) * playback_fps / 24) * step)
+    # VHS's OpenCV clock sometimes advances one native frame at these boundaries.
+    native_offset = 1 if step in (18, 24) else 0
+    assert output.images[:, 0, 0, 0].tolist() == list(range(first + native_offset, 144, step))
+    assert (getattr(video, "easy_media_reference_fps", None) is not None) == sampled
+
+
+def test_reference_sampling_shortens_a_five_second_clip_for_each_stride():
+    module = _load_basic_module()
+    frames = torch.arange(120.0).reshape(-1, 1, 1, 1).expand(-1, 32, 32, 3)
+    source = _FakeVideo(_VideoComponents(frames, None, Fraction(24)))
+    module._resolve_multitrack_video = lambda *_args: source
+
+    def build(stride):
+        return {
+            "frame_rate": 24, "total_length": 120,
+            "tracks": [
+                {"type": "task", "segments": [
+                    {"start_frame": 0, "end_frame": 120, "content": {"images": []}},
+                ]},
+                {"type": "video", "segments": [
+                    {"start_frame": 0, "end_frame": 120, "content": {
+                        "media_type": "video", "source_type": "input", "file_path": "sample.mp4",
+                        "duration": 5, "reference_fps": 4, "reference_interval": stride,
+                    }},
+                ]},
+            ],
+        }
+
+    # Retained frame count, timeline length in project frames, and the reference
+    # playback rate for each stride over a five second 4 FPS reference.
+    expectations = {
+        1: (20, 120),
+        2: (10, 60),
+        3: (7, 42),
+    }
+    for stride, (retained, timeline_frames) in expectations.items():
+        info = module.MultiTrackEditor.execute(
+            {"resolution": "32 x 32 (1:1)", "resize_method": "stretch"},
+            "MiniMax", json.dumps(build(stride)),
+        ).values[0]
+        video_segment = info["tracks"][1]["segments"][0]
+        assert video_segment["content"]["reference_source_range"] == {"start": 0.0, "end": 5.0}
+        assert video_segment["end_frame"] - video_segment["start_frame"] == timeline_frames
+
+        result = module.MultiTrackTaskOutput.execute(info, task_index=0)
+        references = result.values[6]
+        assert len(references) == 1
+        components = references[0].get_components()
+        assert components.frame_rate == Fraction(4)
+        assert components.images.shape[0] == retained
+        assert getattr(references[0], "easy_media_reference_fps", None) == 4.0
+
+
+def test_reference_file_decode_seeks_and_preserves_source_frame_ordinals(tmp_path):
+    pytest.importorskip("av")
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is unavailable")
+
+    # Keep the real ComfyUI decoder isolated from this suite's module stubs.
+    subprocess.run([
+        sys.executable, "-c",
+        "import json, runpy, sys; from pathlib import Path; "
+        "sys.path.append(sys.argv[4]); import pytest; "
+        "sys.path[:] = json.loads(sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['_check_reference_file_decode'](Path(sys.argv[3]))",
+        json.dumps(sys.path), __file__, str(tmp_path), str(Path(pytest.__file__).parents[1]),
+    ], check=True)
+
+
+def _check_reference_file_decode(tmp_path):
+    from comfy_api.latest import InputImpl
+
+    source = tmp_path / "reference.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "nullsrc=s=64x64:r=24:d=8,geq=lum=32+N:cb=128:cr=128",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+        "-c:v", "libx264", "-crf", "0", "-c:a", "aac", str(source),
+    ], check=True)
+    video = _load_video_utils_module(tmp_path)
+    candidate = InputImpl.VideoFromFile(str(source))
+    full = candidate.get_components()
+    base = range(36, 52, 3)
+    fps = Fraction(8)
+
+    window = video.decode_reference_video_window(
+        candidate, str(source), base, fps, Fraction(11, 2),
+    )
+    assert window is not None
+    components, indices = window
+    assert len(components.images) < len(full.images) // 2
+    expected = list(video.vhs_reference_source_indices(base, fps, full.frame_rate, len(full.images)))
+    torch.testing.assert_close(components.images[indices], full.images[expected], rtol=0, atol=0)
+    rate = full.audio["sample_rate"]
+    torch.testing.assert_close(
+        components.audio["waveform"][..., 5 * rate:5 * rate + 256],
+        full.audio["waveform"][..., 5 * rate:5 * rate + 256],
+        rtol=0, atol=0,
+    )
+
+
+def test_reference_preview_selects_the_base_frame_after_skip_and_stride(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("FFmpeg is unavailable")
+    source = tmp_path / "reference.mp4"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-y",
+        "-f", "lavfi", "-i", "nullsrc=s=64x64:r=24:d=6,geq=lum=32+N:cb=128:cr=128",
+        "-c:v", "libx264", "-crf", "0", str(source),
+    ], check=True)
+    video = _load_video_utils_module(tmp_path)
+    video.folder_paths.get_temp_directory = lambda: str(tmp_path)
+    decoded = subprocess.run([
+        ffmpeg, "-v", "error", "-i", str(source), "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+    ], capture_output=True, check=True).stdout
+    frames = torch.frombuffer(bytearray(decoded), dtype=torch.uint8).reshape(-1, 64, 64, 3)
+    assert len(frames) == 144
+    for sample in range(8):
+        base_frame = 2 + sample * 3
+        expected_image = Image.open(stdlib_io.BytesIO(
+            video.decode_multitrack_preview_frame(source, sample, 4 / 3, reference_base=(4, base_frame))
+        )).convert("RGB")
+        expected = torch.frombuffer(bytearray(expected_image.tobytes()), dtype=torch.uint8).reshape(64, 64, 3)
+        assert (frames[base_frame * 6 + 1].float() - expected.float()).abs().mean() < 2
+
+
 def test_paused_multitrack_preview_seek_matches_full_decode(tmp_path):
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -2747,6 +3157,7 @@ def test_multitrack_task_output_schema_and_task_media_selection():
         "SYSTEM_PROMPT", "USER_PROMPT", "TYPE", "LENGTH", "IMAGES", "AUDIO", "VIDEO",
         "IMAGE_INDEXES",
         "LOCKED_AUDIO",
+        "mods",
     ]
 
     images = [torch.zeros(1, 2, 2, 3), torch.ones(1, 2, 2, 3), torch.full((1, 2, 2, 3), 2.0)]
@@ -2793,12 +3204,14 @@ def test_multitrack_task_output_schema_and_task_media_selection():
         selected_video,
         image_indexes,
         locked_audio,
+        mods,
     ) = result.values
     assert system_prompt == ""
     assert user_prompt == "make it move"
     assert task_type == "rv2v"
     assert length == 5
     assert locked_audio is None
+    assert mods == []
     assert selected_images == [images[1], images[2]]
     assert selected_audio[0]["waveform"].flatten().tolist() == list(range(4, 12))
     assert selected_video == [video_track]
@@ -2889,6 +3302,45 @@ def test_multitrack_task_output_restores_project_runtime_media_cache():
 
     assert second is first
     assert tracks_info["_easy_media_cache_status"]["task_output"] == "命中恢复缓存"
+
+
+def test_multitrack_task_output_restores_media_without_reusing_previous_run_refmods(monkeypatch):
+    module = _load_basic_module()
+    loads = []
+
+    class Loader:
+        def load(self, mod_1):
+            loads.append(object())
+            return ([(loads[-1], 1.0)], "")
+
+    monkeypatch.setitem(module.comfy_nodes.NODE_CLASS_MAPPINGS, "MiniMaxH3RefModsLoader", Loader)
+    runtime_cache = {}
+    cache_status = {}
+    info = {
+        "format": "MiniMax",
+        "_easy_media_runtime_cache": runtime_cache,
+        "_easy_media_cache_status": cache_status,
+        "_preloaded_media": {"images": [], "audio": [], "video": []},
+        "_refmod_context": {"names": ["subject"], "cache": module.RefModLoadCache()},
+        "tracks": [{"type": "task", "segments": [{
+            "start_frame": 0, "end_frame": 24,
+            "content": {"user_prompt": "@图片1"},
+        }]}],
+    }
+
+    first = module.MultiTrackTaskOutput.execute(info, prompt_format="default")
+    second = module.MultiTrackTaskOutput.execute(info, prompt_format="default")
+    assert len(loads) == 1
+    assert first[1] == second[1] == "<Video 1>"
+    assert first[9] == second[9] == [(loads[0], 1.0)]
+    assert cache_status["task_output"] == "命中恢复缓存"
+    assert next(iter(runtime_cache.values()))[9] == []
+
+    info["_refmod_context"] = {"names": ["subject"], "cache": module.RefModLoadCache()}
+    fresh_run = module.MultiTrackTaskOutput.execute(info, prompt_format="default")
+    assert len(loads) == 2
+    assert fresh_run[9] == [(loads[1], 1.0)]
+    assert cache_status["task_output"] == "命中恢复缓存"
 
 
 def test_multitrack_task_output_uses_selected_user_prompt_variant():
@@ -4781,8 +5233,64 @@ def test_multitrack_task_output_filters_at_signs_from_prompt_outputs():
     assert prompt_builder_stub.calls[-1][2]["custom_system_prompt"] == "Keep resource references"
 
 
-def test_multitrack_task_output_prompt_relay_joins_task_fragments_inside_marker_ranges():
+@pytest.mark.parametrize(
+    "video_start, mute_mods, source, expected",
+    [
+        (12, False, "<Video 1> <Video 2> <Picture 2>", "<Video 3> <Video 4> <Video 2>"),
+        (0, False, "<Video 1> <Picture 2>", "<Video 1> <Video 2>"),
+        (None, False, "<Video 2> <Picture 1>", "<Video 2> <Video 1>"),
+        (None, False, "<Picture 1> <Picture 2> <Picture 10>", "<Video 1> <Video 2> <Picture 8>"),
+        (None, False, "@图片1 @Picture 2 <Image 3>", "<Video 1> <Video 2> <Picture 1>"),
+        (12, False, "@视频1 <Picture 2>", "<Video 3> <Video 2>"),
+        (12, False, "<Picture 1> <Picture 2> <Audio 1>", "<Video 1> <Video 2> <Audio 1>"),
+        (12, True, "<Video 1> <Picture 2>", "<Video 1> <Picture 2>"),
+    ],
+)
+def test_multitrack_task_output_rewrites_refmod_prompt_tags(
+    monkeypatch, video_start, mute_mods, source, expected,
+):
     module = _load_basic_module()
+
+    class Loader:
+        def load(self, mod_1):
+            return ([(mod_1, 1.0)], "")
+
+    monkeypatch.setitem(module.comfy_nodes.NODE_CLASS_MAPPINGS, "MiniMaxH3RefModsLoader", Loader)
+    task_content = {
+        "task_mode": "ref",
+        "user_prompt": "prompt A",
+        "user_prompt_b": source,
+        "user_prompt_variant": "b",
+        "mods": [
+            {"file_path": "a.safetensors", "muted": mute_mods},
+            {"file_path": "b.safetensors", "muted": mute_mods},
+            {"file_path": "disabled.safetensors", "muted": True},
+        ],
+    }
+    tracks = [{"type": "task", "segments": [
+        {"start_frame": 12, "end_frame": 24, "content": task_content},
+    ]}]
+    videos = []
+    if video_start is not None:
+        tracks.append({"type": "video", "media_index": 0, "segments": [
+            {"start_frame": video_start, "end_frame": video_start + 12, "content": {"media_type": "video"}},
+        ]})
+        videos.append(_FakeVideo(_VideoComponents(torch.zeros(24, 2, 2, 3), None, Fraction(24))))
+    info = {"format": "MiniMax", "frame_rate": 24, "tracks": tracks}
+
+    result = module.MultiTrackTaskOutput.execute(info, video=videos, prompt_format="default")
+
+    assert result.values[1] == expected
+    assert task_content["user_prompt_b"] == source
+    assert result.values[9] == ([] if mute_mods else [("a", 1.0), ("b", 1.0)])
+
+
+def test_multitrack_task_output_prompt_relay_joins_task_fragments_inside_marker_ranges(monkeypatch):
+    module = _load_basic_module()
+    monkeypatch.setattr(
+        module.RefModLoadCache, "load",
+        lambda self, names: [(name, 1.0) for name in names],
+    )
     tracks_info = {
         "total_length": 12,
         "frame_rate": 24,
@@ -4792,7 +5300,14 @@ def test_multitrack_task_output_prompt_relay_joins_task_fragments_inside_marker_
         ],
         "tracks": [{"type": "task", "segments": [
             {"start_frame": 0, "end_frame": 4, "content": {"user_prompt": "first"}},
-            {"start_frame": 4, "end_frame": 8, "content": {"user_prompt": "second"}},
+            {
+                "start_frame": 4,
+                "end_frame": 8,
+                "content": {
+                    "user_prompt": "second <Picture 1> <Picture 2>",
+                    "mods": [{"file_path": "subject.safetensors"}],
+                },
+            },
             {"start_frame": 8, "end_frame": 12, "content": {"user_prompt": "third"}},
         ]}],
     }
@@ -4804,8 +5319,8 @@ def test_multitrack_task_output_prompt_relay_joins_task_fragments_inside_marker_
         [tracks_info], [], [], [], [1], ["promptRelay"],
     )
 
-    assert first.values[1] == "first [0-4] | second [4-6]"
-    assert second.values[1] == "second [6-8] | third [8-12]"
+    assert first.values[1] == "first [0-4] | second <Video 1> <Picture 1> [4-6]"
+    assert second.values[1] == "second <Video 1> <Picture 1> [6-8] | third [8-12]"
 
 
 def test_prompt_builder_supports_t2v_and_i2v_tasks():
@@ -4945,8 +5460,7 @@ def test_multitrack_prompt_enhancer_schema_exposes_requested_inputs_and_outputs(
     assert inputs["enabled"].kwargs["default"] is True
     assert inputs["system_prompt"].kwargs["force_input"] is True
     assert inputs["user_prompt"].kwargs["force_input"] is True
-    assert inputs["llama_model"].kwargs["lazy"] is True
-    assert inputs["llama_model"].kwargs["raw_link"] is True
+    assert "llama_model" not in inputs
     assert schema.inputs[-1].name == "api_account"
     assert "socketless" not in inputs["api_account"].kwargs
     model_options = dict(inputs["model"].kwargs["options"])
@@ -4968,7 +5482,7 @@ def test_multitrack_prompt_enhancer_schema_exposes_requested_inputs_and_outputs(
     for model_name, (default, maximum) in module.PROMPT_ENHANCER_MAX_TOKENS.items():
         child_inputs = {port.name: port for port in model_options[model_name]}
         expected_inputs = (
-            {"inference_mode", "force_offload", "max_size"}
+            {"llama_model", "inference_mode", "force_offload", "max_size"}
             if model_name == module.LLAMACPP_MODEL
             else {"apikey", "max_tokens"}
         )
@@ -4976,6 +5490,26 @@ def test_multitrack_prompt_enhancer_schema_exposes_requested_inputs_and_outputs(
         value_name = "max_size" if model_name == module.LLAMACPP_MODEL else "max_tokens"
         assert child_inputs[value_name].kwargs["default"] == default
         assert child_inputs[value_name].kwargs["max"] == maximum
+    llama_input = next(port for port in model_options[module.LLAMACPP_MODEL] if port.name == "llama_model")
+    assert llama_input.kwargs["lazy"] is True
+    assert llama_input.kwargs["raw_link"] is True
+    strata_inputs = {port.name: port for port in model_options[module.OPENAI_COMPATIBLE_MODEL]}
+    assert set(strata_inputs) == {
+        "apikey", "base_url", "model_name", "force_unload", "reasoning_effort", "temperature", "max_tokens",
+    }
+    assert strata_inputs["max_tokens"].kwargs["default"] == ""
+    assert strata_inputs["base_url"].kwargs["default"] == ""
+    assert strata_inputs["model_name"].kwargs["default"] == ""
+    assert strata_inputs["reasoning_effort"].kwargs["default"] == "high"
+    assert strata_inputs["force_unload"].kwargs["default"] is False
+    assert "without sending max_tokens" in strata_inputs["max_tokens"].kwargs["tooltip"]
+    clip_inputs = {port.name: port for port in model_options["custom_clip (local)"]}
+    assert set(clip_inputs) == {"clip", "max_length", "temperature", "thinking"}
+    assert clip_inputs["clip"].kwargs["raw_link"] is True
+    assert clip_inputs["clip"].kwargs["lazy"] is True
+    assert clip_inputs["max_length"].kwargs["default"] == 512
+    assert clip_inputs["temperature"].kwargs["default"] == 0.7
+    assert clip_inputs["thinking"].kwargs["default"] is False
     assert all(input_port.kwargs.get("tooltip") for input_port in schema.inputs)
     assert all(output_port.kwargs.get("tooltip") for output_port in schema.outputs)
     assert [output.name for output in schema.outputs] == [
@@ -5008,14 +5542,11 @@ def test_multitrack_prompt_enhance_to_project_schema_reuses_enhancer_widgets():
     assert schema.enable_expand is True
     assert set(inputs) == {
         "tracks_info",
-        "llama_model",
         "model",
         "seed",
         "enabled",
         "api_account",
     }
-    assert inputs["llama_model"].kwargs["lazy"] is True
-    assert inputs["llama_model"].kwargs["raw_link"] is True
     assert dict(inputs["model"].kwargs["options"]).keys() == dict(
         module.MultiTrackPromptEnhancer._model_options()
     ).keys()
@@ -5074,6 +5605,7 @@ def test_multitrack_prompt_enhance_to_project_updates_each_task_in_time_order(
         "format": "MiniMax",
         "media_loading": "eager",
         "eager_media_types": ["image", "video"],
+        "_easy_media_runtime_cache": {"previous_prompt": True},
         "media": {"images": [image], "audio": [None], "video": [video]},
         "tracks": [
             {
@@ -5086,8 +5618,9 @@ def test_multitrack_prompt_enhance_to_project_updates_each_task_in_time_order(
                         "content": {
                             "user_prompt_variant": "b",
                             "user_prompt": "unused-a",
-                            "user_prompt_b": "later @prompt",
+                            "user_prompt_b": "later @prompt <Video 1>",
                             "task_mode": "ref",
+                            "mods": [{"file_path": "subject.safetensors"}],
                         },
                     },
                     {
@@ -5128,6 +5661,7 @@ def test_multitrack_prompt_enhance_to_project_updates_each_task_in_time_order(
     )
 
     updated_info, prompts = output.values
+    assert "_easy_media_runtime_cache" not in updated_info
     updated_tasks = module._multitrack_task_segments(updated_info)
     assert prompts == ["enhanced-1", "enhanced-2"]
     assert updated_tasks[0]["content"]["user_prompt"] == "enhanced-1"
@@ -5141,7 +5675,7 @@ def test_multitrack_prompt_enhance_to_project_updates_each_task_in_time_order(
     )
     assert [call["user_prompt"] for call in calls] == [
         ["earlier prompt"],
-        ["later prompt"],
+        ["later prompt <Video 1>"],
     ]
     assert [call["type"] for call in calls] == [["i2v"], ["rv2v"]]
     prompt_builder_calls = sys.modules["easy_media.utils.prompt_builder"].calls
@@ -5216,6 +5750,181 @@ def test_multitrack_prompt_enhance_to_project_apply_updates_expanded_prompts():
     ] == ["first", "second"]
 
 
+def test_multitrack_prompt_enhancer_custom_clip_expands_text_generation(monkeypatch):
+    module = _load_basic_module()
+    images = torch.zeros(2, 4, 4, 3)
+    audio = {"waveform": torch.zeros(1, 1, 10), "sample_rate": 16000}
+    frames = torch.arange(16.0).reshape(4, 2, 2, 1)
+    video = _FakeVideo(_VideoComponents(frames, None, Fraction(12)))
+    calls = []
+
+    def decode_reference(value, *, frame_rate, max_size):
+        assert value is video
+        assert (frame_rate, max_size) == (24, 512)
+        return value.get_components().images.repeat_interleave(2, dim=0)
+
+    def generate_text(**inputs):
+        calls.append(inputs)
+        return module.io.NodeOutput("Enhanced", "Reasoning")
+
+    monkeypatch.setattr(module, "video_frame_batch", decode_reference)
+    monkeypatch.setattr(module.MultiTrackCustomClipGenerate, "hidden", None, raising=False)
+    monkeypatch.setitem(
+        module.comfy_nodes.NODE_CLASS_MAPPINGS, "TextGenerateV2",
+        types.SimpleNamespace(execute=generate_text),
+    )
+
+    output = module.MultiTrackPromptEnhancer.execute(
+        system_prompt=["Expand the scene"],
+        user_prompt=["A rainy street"],
+        images=[None, images],
+        audio=[audio],
+        video=[None, video],
+        model={
+            "model": [module.CUSTOM_CLIP_MODEL],
+            "clip": [["loader", 1]],
+            "max_length": [1024],
+            "temperature": [0.4],
+            "thinking": [True],
+        },
+        seed=[71],
+    )
+
+    link, task_id, file_ids = output.values
+    assert (link[1], task_id, file_ids) == (0, "", "")
+    generator = output.expand[link[0]]
+    assert generator["class_type"] == module.MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID
+    inputs = generator["inputs"]
+    assert inputs["clip"] == ["loader", 1]
+    assert inputs["media"]["videos"] == [video]
+    assert video.components_calls == 0
+
+    clip = object()
+    generated = module.MultiTrackCustomClipGenerate.execute(**{**inputs, "clip": clip})
+    assert generated.values == ("Enhanced",)
+    assert video.components_calls == 1
+    inputs = calls[0]
+    assert inputs["clip"] is clip
+    assert inputs["prompt"] == "A rainy street"
+    assert inputs["system_prompt"] == "Expand the scene"
+    assert inputs["max_length"] == 1024
+    assert inputs["thinking"] is True
+    assert inputs["images"]["image1"] is images
+    assert inputs["audios"]["audio1"] is audio
+    assert torch.equal(inputs["videos"]["video1"], frames.repeat_interleave(2, dim=0))
+    assert inputs["sampling_mode"] == {
+        "sampling_mode": "on",
+        "temperature": 0.4,
+        "top_k": 64,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "repetition_penalty": 1.05,
+        "presence_penalty": 0.0,
+        "seed": 0,
+    }
+
+
+def test_multitrack_prompt_enhance_to_project_applies_custom_clip_text(monkeypatch):
+    module = _load_basic_module()
+    calls = []
+    task_output = module.MultiTrackTaskOutput.execute
+
+    def prepare_task(_cls, *args, **kwargs):
+        calls.append(("prepare", kwargs["task_index"]))
+        return task_output(*args, **kwargs)
+
+    def generate_text(**kwargs):
+        calls.append(("generate", kwargs["prompt"]))
+        return module.io.NodeOutput("Expanded", "Thinking")
+
+    monkeypatch.setattr(module.MultiTrackTaskOutput, "execute", classmethod(prepare_task))
+    monkeypatch.setattr(module.MultiTrackCustomClipGenerate, "hidden", None, raising=False)
+    monkeypatch.setitem(
+        module.comfy_nodes.NODE_CLASS_MAPPINGS, "TextGenerateV2",
+        types.SimpleNamespace(execute=generate_text),
+    )
+    tracks_info = {"tracks": [{"type": "task", "segments": [{
+        "start_frame": 0,
+        "end_frame": 24,
+        "content": {"user_prompt": "A", "user_prompt_b": "Original", "user_prompt_variant": "b"},
+    }]}]}
+
+    output = module.MultiTrackPromptEnhanceToProject.execute(
+        tracks_info=[tracks_info],
+        model={"model": [module.CUSTOM_CLIP_MODEL], "clip": [["loader", 0]]},
+    )
+
+    tracks_link, prompts_link = output.values
+    apply_inputs = output.expand[tracks_link[0]]["inputs"]
+    text_link = apply_inputs["prompt_0"]
+    assert (tracks_link[1], prompts_link[1], text_link[1]) == (0, 1, 0)
+    assert prompts_link[0] == tracks_link[0]
+    generator = output.expand[text_link[0]]
+    assert generator["class_type"] == module.MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID
+    assert calls == []
+    assert generator["inputs"]["max_length"] == 512
+    assert generator["inputs"]["temperature"] == 0.7
+    assert generator["inputs"]["thinking"] is False
+    assert generator["inputs"]["task_index"] == 0
+    generated = module.MultiTrackCustomClipGenerate.execute(**{**generator["inputs"], "clip": object()})
+    assert calls == [("prepare", 0), ("generate", "Original")]
+
+    result = module.MultiTrackPromptEnhanceToProjectApply.execute(
+        **{**apply_inputs, "prompt_0": generated[0]},
+    )
+    original = tracks_info["tracks"][0]["segments"][0]["content"]
+    updated = result[0]["tracks"][0]["segments"][0]["content"]
+    assert original["user_prompt_b"] == "Original"
+    assert updated["user_prompt_b"] == "Expanded"
+    assert updated["user_prompt"] == "A"
+    assert result[1] == ["Expanded"]
+
+
+def test_multitrack_selected_prompt_does_not_fall_back_when_explicitly_empty():
+    module = _load_basic_module()
+    content = {"user_prompt": "", "text": "legacy A", "user_prompt_b": "B"}
+    assert module._selected_multitrack_user_prompt(content) == ""
+    assert module._selected_multitrack_user_prompt({**content, "user_prompt_variant": "b"}) == "B"
+    del content["user_prompt"]
+    assert module._selected_multitrack_user_prompt(content) == "legacy A"
+
+
+@pytest.mark.parametrize(("port", "media_type", "limit", "item"), [
+    ("images", "images", 50, torch.zeros(1, 1, 1, 3)),
+    ("audio", "audios", 100, {"waveform": torch.zeros(1, 1, 1), "sample_rate": 16000}),
+    ("video", "videos", 100, object()),
+])
+def test_multitrack_custom_clip_reports_media_limit(monkeypatch, port, media_type, limit, item):
+    module = _load_basic_module()
+    monkeypatch.setitem(module.comfy_nodes.NODE_CLASS_MAPPINGS, "TextGenerateV2", object)
+    model = {"model": module.CUSTOM_CLIP_MODEL, "clip": [["loader", 0]]}
+    with pytest.raises(ValueError, match=f"received {limit + 1} {media_type} batches.*at most {limit}"):
+        module.MultiTrackPromptEnhancer.execute(model=model, **{port: [item] * (limit + 1)})
+
+
+def test_multitrack_custom_clip_rejects_length_over_the_core_limit(monkeypatch):
+    module = _load_basic_module()
+    monkeypatch.setitem(module.comfy_nodes.NODE_CLASS_MAPPINGS, "TextGenerateV2", object)
+    model = {"model": module.CUSTOM_CLIP_MODEL, "clip": [["loader", 0]], "max_length": [32769]}
+    with pytest.raises(ValueError, match="max_length must be between 1 and 32768, got 32769"):
+        module.MultiTrackPromptEnhancer.execute(model=model)
+
+
+def test_multitrack_custom_clip_rejects_empty_final_prompt(monkeypatch):
+    module = _load_basic_module()
+    monkeypatch.setattr(module.MultiTrackCustomClipGenerate, "hidden", None, raising=False)
+    monkeypatch.setitem(
+        module.comfy_nodes.NODE_CLASS_MAPPINGS, "TextGenerateV2",
+        types.SimpleNamespace(execute=lambda **_: module.io.NodeOutput("", "unfinished thinking")),
+    )
+    with pytest.raises(ValueError, match="task segment 3.*did not produce a final prompt.*max_length=16"):
+        module.MultiTrackCustomClipGenerate.execute(
+            clip=object(), prompt="Original", system_prompt="", max_length=16,
+            temperature=0.7, thinking=True, media={"images": [], "audios": [], "videos": []},
+            task_index=2,
+        )
+
+
 def test_multitrack_prompt_enhance_to_project_collects_local_expansion(monkeypatch):
     module = _load_basic_module()
     call_count = 0
@@ -5250,7 +5959,11 @@ def test_multitrack_prompt_enhance_to_project_collects_local_expansion(monkeypat
 
     output = module.MultiTrackPromptEnhanceToProject.execute(
         tracks_info=[tracks_info],
-        model=[{"model": module.LLAMACPP_MODEL, "force_offload": True}],
+        model=[{
+            "model": module.LLAMACPP_MODEL,
+            "llama_model": [["loader", 0]],
+            "force_offload": True,
+        }],
     )
 
     apply_node = output.expand["multitrack_prompt_project_apply"]
@@ -5267,6 +5980,7 @@ def test_multitrack_prompt_enhance_to_project_collects_local_expansion(monkeypat
         "multitrack_prompt_project_apply",
     }
     assert [call["model"][0]["force_offload"] for call in calls] == [False, True]
+    assert [call["model"][0]["llama_model"] for call in calls] == [[["loader", 0]]] * 2
 
 
 def test_multitrack_prompt_enhance_to_project_has_chinese_localization():
@@ -5278,8 +5992,10 @@ def test_multitrack_prompt_enhance_to_project_has_chinese_localization():
     assert "媒体" in translation["description"]
     assert "纯文本" not in json.dumps(translation, ensure_ascii=False)
     assert set(translation["inputs"]) == {
+        "base_url", "model_name", "force_unload", "reasoning_effort", "temperature",
+        "model_clip", "model_max_length", "model_temperature", "model_thinking",
         "tracks_info",
-        "llama_model",
+        "model_llama_model",
         "model",
         "inference_mode",
         "force_offload",
@@ -5323,6 +6039,130 @@ def test_multitrack_prompt_enhancer_returns_user_prompt_unchanged_when_disabled(
 
     assert output.values == ("Keep this prompt unchanged", "", "")
     assert output.expand is None
+
+
+@pytest.mark.parametrize(("output_limit", "expected_limit"), [(8192, 8192), ("", None)])
+@pytest.mark.parametrize("base_url", ["", "http://host:8080/v1"])
+def test_multitrack_strata_project_forwards_options_and_writes_final_prompts(monkeypatch, output_limit, expected_limit, base_url):
+    module = _load_basic_module()
+    calls = []
+    events = []
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: events.append("comfy_cleanup"))
+
+    class FakeClient:
+        def __init__(self, model, api_key, **kwargs):
+            calls.append((model, api_key, kwargs))
+
+        def enhance(self, **kwargs):
+            events.append("strata_request")
+            assert kwargs["max_tokens"] == expected_limit
+            return types.SimpleNamespace(prompt=f"enhanced-{len(calls)}", task_id="", file_ids="")
+
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    info = {
+        "frame_rate": 24, "format": "MiniMax", "media": {},
+        "tracks": [{"type": "task", "segments": [
+            {"start_frame": 0, "end_frame": 120, "content": {"user_prompt": "first"}},
+            {"start_frame": 120, "end_frame": 240, "content": {"user_prompt": "second"}},
+        ]}],
+    }
+    options = {
+        "model": [module.OPENAI_COMPATIBLE_MODEL], "base_url": [base_url], "model_name": ["qwen-local"],
+        "apikey": ["local-key"], "force_unload": [False],
+        "reasoning_effort": ["low"], "temperature": [0.4], "max_tokens": [output_limit],
+    }
+    updated, prompts = module.MultiTrackPromptEnhanceToProject.execute(
+        tracks_info=[info], model=[options], seed=[42],
+    ).values
+    assert prompts == ["enhanced-1", "enhanced-2"]
+    assert [item["content"]["user_prompt"] for item in updated["tracks"][0]["segments"]] == prompts
+    assert info["tracks"][0]["segments"][0]["content"]["user_prompt"] == "first"
+    expected_options = {key: value[0] for key, value in options.items() if key not in {"model", "apikey", "max_tokens"}}
+    expected_options["timeout"] = 600.0
+    assert calls == [(module.OPENAI_COMPATIBLE_MODEL, "local-key", expected_options)] * 2
+    assert events == ["comfy_cleanup", "strata_request"] * 2
+
+
+@pytest.mark.parametrize("force_unload", [False, True])
+@pytest.mark.parametrize(("output_limit", "expected_limit"), [
+    (None, None), ("", None), ("  ", None), ([""], None),
+    ("32768", 32768), ([32768], 32768), (131072, 131072),
+])
+def test_multitrack_strata_cleans_comfyui_before_request(monkeypatch, force_unload, output_limit, expected_limit):
+    module = _load_basic_module()
+    events = []
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: events.append("comfy_cleanup"))
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            assert _kwargs["base_url"] == ""
+
+        def enhance(self, **kwargs):
+            events.append("strata_request")
+            assert kwargs["max_tokens"] == expected_limit
+            return types.SimpleNamespace(prompt="enhanced", task_id="", file_ids="")
+
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    output = module.MultiTrackPromptEnhancer.execute(
+        system_prompt=["System"], user_prompt=["User"],
+        model=[{"model": module.OPENAI_COMPATIBLE_MODEL, "force_unload": force_unload, "max_tokens": output_limit}],
+    )
+    assert output.values == ("enhanced", "", "")
+    assert events == ["comfy_cleanup", "strata_request"]
+
+
+@pytest.mark.parametrize("output_limit", ["invalid", "32768.5", "0", "-1"])
+def test_multitrack_strata_rejects_invalid_output_limits_before_inference(monkeypatch, output_limit):
+    module = _load_basic_module()
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: pytest.fail("Invalid request must not unload models"))
+    monkeypatch.setattr(module, "PromptEnhancerClient", lambda *_args, **_kwargs: pytest.fail("Invalid request must not create a client"))
+    with pytest.raises(RuntimeError, match="Prompt enhancement failed"):
+        module.MultiTrackPromptEnhancer.execute(
+            system_prompt=["System"], user_prompt=["User"],
+            model=[{"model": module.OPENAI_COMPATIBLE_MODEL, "max_tokens": output_limit}],
+        )
+
+
+def test_multitrack_strata_stops_before_request_when_comfyui_cleanup_fails(monkeypatch):
+    module = _load_basic_module()
+
+    def fail_cleanup():
+        raise RuntimeError("Failed to release ComfyUI model memory")
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def enhance(self, **kwargs):
+            pytest.fail("Strata must not be requested after cleanup failure")
+
+    monkeypatch.setattr(module, "unload_comfyui_models", fail_cleanup)
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    with pytest.raises(RuntimeError, match="Failed to release ComfyUI model memory"):
+        module.MultiTrackPromptEnhancer.execute(
+            system_prompt=["System"], user_prompt=["User"],
+            model=[{"model": module.OPENAI_COMPATIBLE_MODEL}],
+        )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_multitrack_cloud_or_disabled_enhancer_keeps_comfyui_models(monkeypatch, enabled):
+    module = _load_basic_module()
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: pytest.fail("Unexpected model cleanup"))
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            assert enabled
+
+        def enhance(self, **kwargs):
+            return types.SimpleNamespace(prompt="enhanced", task_id="", file_ids="")
+
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    output = module.MultiTrackPromptEnhancer.execute(
+        system_prompt=["System"], user_prompt=["User"], enabled=[enabled],
+        model=[{"model": module.PROMPT_ENHANCER_MODELS[1] if enabled else module.OPENAI_COMPATIBLE_MODEL}],
+    )
+    assert output.values == ("enhanced" if enabled else "User", "", "")
 
 
 def test_multitrack_prompt_enhance_to_project_resolves_deferred_reference_video(
@@ -5403,13 +6243,36 @@ def test_multitrack_prompt_enhancer_passes_connected_llama_model_link_to_expansi
 
     output = module.MultiTrackPromptEnhancer.execute(
         user_prompt=["Enhance this prompt"],
-        llama_model=[["llama-loader", 0]],
-        model=[{"model": module.LLAMACPP_MODEL}],
+        model={"model": [module.LLAMACPP_MODEL], "llama_model": [["llama-loader", 0]]},
     )
 
     expanded = output.expand["local_llama_prompt_enhancer"]
     assert expanded["inputs"]["llama_model"] == ["llama-loader", 0]
     assert "check_lazy_status" not in module.MultiTrackPromptEnhancer.__dict__
+
+
+def test_migrate_multitrack_prompt_enhancer_inputs_preserves_api_links():
+    module = _load_basic_module()
+    enhancer = module.MULTITRACK_PROMPT_ENHANCER_NODE_ID
+    project = module.MULTITRACK_PROMPT_PROJECT_NODE_ID
+    legacy_link = ["old-loader", 0]
+    new_link = ["new-loader", 0]
+    request = {"prompt": {
+        "1": {"class_type": enhancer, "inputs": {"model": module.LLAMACPP_MODEL, "llama_model": legacy_link}},
+        "2": {"class_type": project, "inputs": {
+            "model": module.LLAMACPP_MODEL, "llama_model": legacy_link, "model.llama_model": new_link,
+        }},
+        "3": {"class_type": project, "inputs": {
+            "model": "Custom CLIP (自定义)", "llama_model": legacy_link, "model.clip": new_link,
+        }},
+        "4": {"class_type": module.LLAMA_CPP_INSTRUCT_NODE_ID, "inputs": {"llama_model": legacy_link}},
+    }}
+
+    assert module.migrate_multitrack_prompt_enhancer_inputs(request) is request
+    assert request["prompt"]["1"]["inputs"] == {"model": module.LLAMACPP_MODEL, "model.llama_model": legacy_link}
+    assert request["prompt"]["2"]["inputs"] == {"model": module.LLAMACPP_MODEL, "model.llama_model": new_link}
+    assert request["prompt"]["3"]["inputs"] == {"model": "custom_clip (local)", "model.clip": new_link}
+    assert request["prompt"]["4"]["inputs"] == {"llama_model": legacy_link}
 
 
 def test_multitrack_prompt_enhancer_expands_local_llama_instruct_node():
@@ -5422,9 +6285,9 @@ def test_multitrack_prompt_enhancer_expands_local_llama_instruct_node():
         system_prompt=["System"],
         user_prompt=["Enhance this prompt"],
         images=[image],
-        llama_model=[llama_model],
         model=[{
             "model": module.LLAMACPP_MODEL,
+            "llama_model": [llama_model],
             "inference_mode": "images",
             "max_frames": 48,
             "force_offload": True,
@@ -5497,8 +6360,7 @@ def test_multitrack_prompt_enhancer_unwraps_tuple_wrapped_llama_model():
 
     output = module.MultiTrackPromptEnhancer.execute(
         user_prompt=["Enhance this prompt"],
-        llama_model=[(llama_model,)],
-        model=[{"model": module.LLAMACPP_MODEL}],
+        model=[{"model": module.LLAMACPP_MODEL, "llama_model": [(llama_model,)]}],
     )
 
     expanded = output.expand["local_llama_prompt_enhancer"]
@@ -5511,8 +6373,7 @@ def test_multitrack_prompt_enhancer_reports_missing_local_llama_node():
     with pytest.raises(RuntimeError) as error:
         module.MultiTrackPromptEnhancer.execute(
             user_prompt=["Prompt"],
-            llama_model=[object()],
-            model=[{"model": module.LLAMACPP_MODEL}],
+            model=[{"model": module.LLAMACPP_MODEL, "llama_model": [object()]}],
         )
 
     assert module.LLAMA_CPP_INSTRUCT_NODE_ID in str(error.value)
@@ -5699,6 +6560,8 @@ def test_multitrack_prompt_enhancer_has_complete_chinese_localization():
     translation = node_defs["easy multiTrackPromptEnhancer"]
 
     assert set(translation["inputs"]) == {
+        "base_url", "model_name", "force_unload", "reasoning_effort", "temperature",
+        "model_clip", "model_max_length", "model_temperature", "model_thinking",
         "system_prompt",
         "user_prompt",
         "type",
@@ -5707,7 +6570,7 @@ def test_multitrack_prompt_enhancer_has_complete_chinese_localization():
         "video",
         "audio",
         "files",
-        "llama_model",
+        "model_llama_model",
         "model",
         "inference_mode",
         "force_offload",
@@ -5721,7 +6584,7 @@ def test_multitrack_prompt_enhancer_has_complete_chinese_localization():
         "api_account",
     }
     assert all("tooltip" in input_translation for input_translation in translation["inputs"].values())
-    assert module.LLAMA_CPP_INSTALL_URL in translation["inputs"]["llama_model"]["tooltip"]
+    assert module.LLAMA_CPP_INSTALL_URL in translation["inputs"]["model_llama_model"]["tooltip"]
     assert translation["outputs"] == {
         "0": {"name": "提示词", "tooltip": "增强后的视频提示词。"},
         "1": {
@@ -6248,8 +7111,9 @@ def test_multi_images_loader_resizes_ordered_image_list(monkeypatch):
         {"source_type": "input", "file_path": "second.png"},
     ]}
     result = module.MultiImagesLoader.execute(
-        {"resolution": "width x height (longest)", "resize_to_pixel": 120, "resize_method": "crop"},
-        json.dumps(image_data),
+        resolution={"resolution": "width x height (longest)", "resize_to_pixel": 120, "resize_method": "crop"},
+        max_limit=-1,
+        image_data=json.dumps(image_data),
     )
 
     assert calls == [(120, 60, "crop"), (60, 120, "crop")]
@@ -6261,6 +7125,8 @@ def test_multi_images_loader_resizes_ordered_image_list(monkeypatch):
 def test_multi_images_loader_rejects_more_than_25_images():
     module = _load_basic_module()
     with pytest.raises(ValueError, match="at most 25"):
-        module.MultiImagesLoader.execute("width x height (auto)", {
-            "images": [{"source_type": "input", "file_path": "x.png"}] * 26,
-        })
+        module.MultiImagesLoader.execute(
+            resolution="width x height (auto)",
+            max_limit=-1,
+            image_data={"images": [{"source_type": "input", "file_path": "x.png"}] * 26},
+        )

@@ -4,9 +4,10 @@ import yaml
 import nodes as _nodes
 
 from typing_extensions import override
-from comfy_api.latest import ComfyExtension, io
+from comfy_api.latest import ComfyAPI, ComfyExtension, io
 from aiohttp import web
 from .nodes import *
+from .nodes.basic import migrate_multitrack_prompt_enhancer_inputs
 from .routes import *
 from .utils.bernini_s2v_model_patch import apply_bernini_s2v_model_patches
 
@@ -48,6 +49,17 @@ else:
 # Register extension
 class EasyMediaExtension(ComfyExtension):
     @override
+    async def on_load(self) -> None:
+        server.PromptServer.instance.add_on_prompt_handler(migrate_multitrack_prompt_enhancer_inputs)
+        widget_ids = ["project_name", "segment_start_number", "segment_count", "project_save"]
+        await ComfyAPI().node_replacement.register(io.NodeReplace(
+            new_node_id=EasySaveVideosToProject.define_schema().node_id,
+            old_node_id="easy overwriteProjectVideos",
+            old_widget_ids=widget_ids,
+            input_mapping=[{"new_id": name, "old_id": name} for name in ("video", "latent", *widget_ids)],
+        ))
+
+    @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         nodes = [
             # TimelineEditor
@@ -60,6 +72,7 @@ class EasyMediaExtension(ComfyExtension):
             MultiImagesLoader,
             MultiTrackTaskOutput,
             MultiTrackPromptEnhancer,
+            MultiTrackCustomClipGenerate,
             MultiTrackPromptEnhanceToProject,
             MultiTrackPromptEnhanceToProjectApply,
             MultiTrackPromptEnhancerImageListBridge,
@@ -70,12 +83,16 @@ class EasyMediaExtension(ComfyExtension):
             RecognizeSubtitle,
             AddSubtitleToVideo,
             # Image
+            EasyFaceBeautify,
+            EasyFaceBeautifyStatic,
             MakeRefsCompositeBySam3,
             ImageIndexesToIntList,
             # Audio
             EasyAudioMerge,
             EasyMinimaxH3AudioLock,
             # Video
+            PanoramaToVideo,
+            StreetViewToVideo,
             EasySaveVideo,
             EasyCompareVideos,
             EasyGetAudioFromVideo,
@@ -92,9 +109,12 @@ class EasyMediaExtension(ComfyExtension):
             MakeVideoList,
             # Common
             EasyModelLoaderPack,
+            EasyTAELoader,
             MatchLine,
             APIWorkflowGate,
             # MiniMax
+            EasyMiniMaxH3MediaToRefs,
+            EasyMiniMaxSaveH3RefMods,
             EasyMiniMaxH3MotionContextHard,
             EasyMiniMaxH3ContextSwap,
             EasyMiniMaxH3HiResContinuity,
@@ -111,13 +131,30 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3AudioContextLatent,
             EasyH3LockedAudioDurationAlign,
             EasyH3LockedAudioSelect,
+            EasyH3JointProxyDecode,
             EasyH3ProjectArtifact,
+            EasyTelaLoader,
+            EasyTelaLoraLoader,
+            EasyTelaTask,
+            EasyTelaRender,
+            EasyTelaRelease,
+            EasyTelaArtifact,
             EasyH3ProjectStaticPrepare,
+            EasyH3ProjectContextWindows,
+            EasyH3FirstPassCheckpoint,
+            EasyH3ContextPrompt,
+            EasyH3ContextSampleSpan,
+            EasyH3FirstVideoToken,
+            EasyH3ContextDetail,
+            EasyH3WindowConditioning,
             EasyMultiTrackProject,
             EasyMultiTrackProjectVideoCombine,
+            EasyGetVideosFromProject,
+            EasySaveVideosToProject,
             EasyMiniMaxH3ToVideo,
             EasyMinimaxPromptOverride,
             EasyMiniMaxH3ReferenceToVideoBridge,
+            EasyCodecOPSDRef2VAEncode,
             EasyRemoveH3MotionContextLatent,
             # Wan
             BerniniModelPatch,

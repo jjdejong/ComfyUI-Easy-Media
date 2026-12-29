@@ -82,9 +82,31 @@ vi.mock('@/components/widgets/multitrack/PreviewArea', () => ({
         </button>
       ) : null}
       {selectedSegment?.trackType === 'task' ? (
-        <div data-testid="selected-task-user-prompt">
-          {selectedSegment.segment.content.user_prompt ?? ''}
-        </div>
+        <>
+          <div data-testid="selected-task-user-prompt">{selectedSegment.segment.content.user_prompt ?? ''}</div>
+          <button
+            type="button"
+            onClick={() => onSelectedSegmentContentChange({ joint_decode: !selectedSegment.segment.content.joint_decode })}
+          >
+            toggle joint decode
+          </button>
+        </>
+      ) : null}
+      {selectedSegment?.trackType === 'video' ? (
+        <>
+          <button
+            type="button"
+            onClick={() => onSelectedSegmentContentChange({ reference_interval: 3 })}
+          >
+            set reference interval 3
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectedSegmentContentChange({ reference_interval: 1 })}
+          >
+            set reference interval 1
+          </button>
+        </>
       ) : null}
       {!selectedSegment ? (
         <button
@@ -104,12 +126,13 @@ vi.mock('@/components/widgets/multitrack/PreviewArea', () => ({
 vi.mock('@/components/widgets/multitrack/MultiTrackRuler', () => ({
   MULTITRACK_LEFT_GUTTER: 28,
   MULTITRACK_RIGHT_RESERVE: 48,
-  MultiTrackRuler: ({ totalLength, onSeek, onScrubStart, onScrubEnd, taskMarkers, onMoveTaskMarker, onDeleteTaskMarker }: {
+  MultiTrackRuler: ({ totalLength, onSeek, onScrubStart, onScrubEnd, taskMarkers, taskMarkerLabels, onMoveTaskMarker, onDeleteTaskMarker }: {
     totalLength: number
     onSeek: (time: number) => void
     onScrubStart?: () => void
     onScrubEnd?: () => void
     taskMarkers: TrackData['task_markers']
+    taskMarkerLabels?: ReadonlyMap<number, string>
     onMoveTaskMarker: (markerId: string, frame: number) => void
     onDeleteTaskMarker: (markerId: string) => void
   }) => (
@@ -131,6 +154,7 @@ vi.mock('@/components/widgets/multitrack/MultiTrackRuler', () => ({
       </button>
       <button type="button" onClick={onScrubEnd}>end ruler scrub</button>
       <span data-testid="task-marker-count">{taskMarkers?.length ?? 0}</span>
+      <span data-testid="task-marker-labels">{[...(taskMarkerLabels?.values() ?? [])].join(', ')}</span>
       {taskMarkers?.[0] ? (
         <>
           <button type="button" onClick={() => onMoveTaskMarker(taskMarkers[0].id, 7)}>move first marker</button>
@@ -545,6 +569,91 @@ function resizableNode(initialHeight: number) {
 describe('MultiTrackWidget', () => {
   beforeEach(() => {
     vi.mocked(loadBrowserVideoMetadata).mockResolvedValue({ duration: 1, width: 1920, height: 1080 })
+  })
+
+  it.each([['zh', '01'], ['en', '01 (Joint)']])('renders %s timeline markers after toggling joint decode', (locale, label) => {
+    const data = createDefaultTrackData()
+    data.tracks[0].segments = [{
+      id: 'joint-task', start_frame: 0, end_frame: 124, color: data.tracks[0].color,
+      content: { media_type: 'none', task_mode: 'default' },
+    }]
+    const onChange = vi.fn()
+    const props = {
+      ...widgetProps(),
+      app: { ui: { settings: { settingsValues: { 'Comfy.Locale': locale } } } } as ReactWidgetProps<TrackData>['app'],
+      node: { widgets: [{ name: 'format', value: 'MiniMax' }] } as ReactWidgetProps<TrackData>['node'],
+      onChange,
+    }
+    const view = render(<MultiTrackWidget {...props} value={data} />)
+    fireEvent.click(screen.getByRole('button', { name: 'select task segment' }))
+    fireEvent.click(screen.getByRole('button', { name: 'toggle joint decode' }))
+
+    const enabled = onChange.mock.lastCall?.[0] as TrackData
+    expect(enabled.tracks[0].segments[0].content.joint_decode).toBe(true)
+    view.rerender(<MultiTrackWidget {...props} value={enabled} />)
+    expect(screen.getByTestId('task-marker-labels').textContent).toBe(label)
+
+    fireEvent.click(screen.getByRole('button', { name: 'toggle joint decode' }))
+    const disabled = onChange.mock.lastCall?.[0] as TrackData
+    expect(disabled.tracks[0].segments[0].content.joint_decode).toBe(false)
+    view.rerender(<MultiTrackWidget {...props} value={disabled} />)
+    expect(screen.getByTestId('task-marker-labels').textContent).toBe('')
+  })
+
+  it('shortens a MiniMax reference clip when the sampling stride changes', async () => {
+    const data = createDefaultTrackData()
+    data.total_length = 120
+    data.tracks[0].segments = [{
+      id: 'task-ref',
+      start_frame: 0,
+      end_frame: 120,
+      color: data.tracks[0].color,
+      content: { media_type: 'none', images: [] },
+    }]
+    data.tracks[1].segments = [{
+      id: 'video-ref',
+      start_frame: 0,
+      end_frame: 120,
+      color: data.tracks[1].color,
+      content: {
+        media_type: 'video',
+        source_type: 'input',
+        file_path: 'clips/shot.mp4',
+        file_name: 'shot.mp4',
+        duration: 5,
+        reference_fps: 4,
+      },
+    }]
+    const onChange = vi.fn()
+    const node = { widgets: [{ name: 'format', value: 'MiniMax' }] }
+    const { rerender } = render(
+      <MultiTrackWidget {...widgetProps()} value={data} onChange={onChange} node={node as never} />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'select video segment' }))
+    fireEvent.click(screen.getByRole('button', { name: 'set reference interval 3' }))
+    await waitFor(() => expect(onChange).toHaveBeenCalled())
+
+    const sampled = onChange.mock.lastCall?.[0] as TrackData
+    const sampledClip = sampled.tracks[1].segments[0]
+    // 5 seconds at 4 FPS keeps 7 frames, so the clip occupies 42 project frames.
+    expect(sampledClip.content.reference_interval).toBe(3)
+    expect(sampledClip.content.reference_source_range).toEqual({ start: 0, end: 5 })
+    expect(sampledClip.end_frame - sampledClip.start_frame).toBe(42)
+    expect(sampled.tracks[0].segments[0].end_frame).toBe(42)
+    expect(sampled.total_length).toBe(42)
+
+    rerender(
+      <MultiTrackWidget {...widgetProps()} value={sampled} onChange={onChange} node={node as never} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'set reference interval 1' }))
+    await waitFor(() => expect(onChange).toHaveBeenCalled())
+
+    const restored = onChange.mock.lastCall?.[0] as TrackData
+    const restoredClip = restored.tracks[1].segments[0]
+    expect(restoredClip.content.reference_interval).toBeUndefined()
+    expect(restoredClip.content.reference_source_range).toEqual({ start: 0, end: 5 })
+    expect(restoredClip.end_frame - restoredClip.start_frame).toBe(120)
   })
 
   it('fills a requested video gap without moving the following clip', async () => {

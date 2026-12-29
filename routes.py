@@ -5,8 +5,8 @@ Endpoints
 ---------
 GET /easy-media/media/list
     Query params:
-        source    – "inputs" | "outputs" | "local"
-        type      – "all" | "image" | "audio" | "video"  (default: "all")
+        source    – "inputs" | "outputs" | "local" | "checkpoints"
+        type      – "all" | "image" | "audio" | "video" | "mod" (default: "all")
         path      – required when source == "local", absolute root folder path
         subfolder – optional relative subfolder to list (default: root)
 
@@ -36,7 +36,9 @@ from aiohttp import web
 import folder_paths
 
 from .utils.prompt_builder import get_system_prompt_options
+from .utils.refmods import list_refmods, refmod_thumbnail
 from .utils.llm_api import load_api_key_from_config
+from .utils.project_demo import load_project_demo, save_project_demo
 from .utils.h3_project import (
     delete_h3_project,
     delete_h3_project_video,
@@ -91,7 +93,7 @@ register_workflow_routes(
 async def handle_h3_project(request: web.Request) -> web.Response:
     project_name = request.rel_url.query.get("project_name", "")
     try:
-        return web.json_response(load_h3_project_data(project_name))
+        return web.json_response(load_h3_project_data(project_name, allow_empty=True))
     except (FileNotFoundError, TypeError, ValueError) as error:
         return web.json_response({"error": str(error)}, status=404)
     except Exception as error:
@@ -118,6 +120,29 @@ async def handle_h3_projects(_request: web.Request) -> web.Response:
     except Exception as error:
         traceback.print_exc()
         return web.json_response({"error": f"Failed to list H3 projects: {error}"}, status=500)
+
+
+@PromptServer.instance.routes.get("/easy-media/project/demo")
+async def handle_get_project_demo(request: web.Request) -> web.Response:
+    project_name = request.rel_url.query.get("project_name", "")
+    try:
+        return web.json_response({"clips": load_project_demo(project_name)})
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": str(error)}, status=500)
+
+
+@PromptServer.instance.routes.put("/easy-media/project/demo")
+async def handle_put_project_demo(request: web.Request) -> web.Response:
+    project_name = request.rel_url.query.get("project_name", "")
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Request must contain a JSON object")
+        return web.json_response({"clips": save_project_demo(project_name, payload.get("clips"))})
+    except (TypeError, ValueError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except OSError as error:
+        return web.json_response({"error": str(error)}, status=500)
 
 
 @PromptServer.instance.routes.delete("/easy-media/project")
@@ -206,7 +231,12 @@ async def handle_media_list(request: web.Request) -> web.Response:
 
     allowed = allowed_extensions(media_type)
 
-    if source == "inputs":
+    if source == "checkpoints" and media_type == "mod":
+        try:
+            items = await asyncio.to_thread(list_refmods, subfolder)
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
+    elif source == "inputs":
         base = Path(folder_paths.get_input_directory())
         items = list_dir_shallow(base, subfolder, "inputs", allowed)
     elif source == "outputs":
@@ -238,6 +268,17 @@ async def handle_media_list(request: web.Request) -> web.Response:
         content_type="application/json",
         text=json.dumps({"items": items}),
     )
+
+
+@PromptServer.instance.routes.get("/easy-media/refmods/preview")
+async def handle_refmod_preview(request: web.Request) -> web.StreamResponse:
+    try:
+        thumbnail = await asyncio.to_thread(refmod_thumbnail, request.rel_url.query.get("path", ""))
+    except ValueError as error:
+        return web.json_response({"error": str(error)}, status=400)
+    if thumbnail is None:
+        raise web.HTTPNotFound()
+    return web.FileResponse(thumbnail, headers={"Cache-Control": "no-cache"})
 
 
 @PromptServer.instance.routes.get("/easy-media/media/recent")
@@ -563,6 +604,15 @@ async def handle_video_preview_frame(request: web.Request) -> web.Response:
             raise ValueError("frame must be a nonnegative integer")
         if not isinstance(fps, (int, float)) or not math.isfinite(fps) or fps <= 0:
             raise ValueError("fps must be a positive finite number")
+        reference_base = None
+        if "reference_base_fps" in data or "reference_base_frame" in data:
+            base_fps = data.get("reference_base_fps")
+            base_frame = data.get("reference_base_frame")
+            if type(base_fps) not in (int, float) or not math.isfinite(base_fps) or base_fps < 1:
+                raise ValueError("reference_base_fps must be finite and at least 1")
+            if type(base_frame) is not int or base_frame < 0:
+                raise ValueError("reference_base_frame must be a nonnegative integer")
+            reference_base = (float(base_fps), base_frame)
         if data.get("source_type") == "url":
             url = data.get("url")
             if not isinstance(url, str) or not url:
@@ -572,7 +622,11 @@ async def handle_video_preview_frame(request: web.Request) -> web.Response:
         else:
             video_path = resolve_segment_video_path(data)
         async with _PREVIEW_FRAME_LOCK:
-            image = await asyncio.to_thread(decode_multitrack_preview_frame, video_path, frame, float(fps))
+            image = await asyncio.to_thread(
+                decode_multitrack_preview_frame, video_path, frame, float(fps),
+                reference_sampling=data.get("reference_sampling") is True,
+                reference_base=reference_base,
+            )
         return web.Response(body=image, content_type="image/jpeg")
     except (ValueError, FileNotFoundError) as error:
         return web.json_response({"error": str(error)}, status=400)
@@ -785,3 +839,55 @@ async def handle_subtitle_speech(request: web.Request) -> web.Response:
     except Exception as error:
         traceback.print_exc()
         return web.json_response({"error": f"Subtitle speech generation failed: {error}"}, status=500)
+
+
+@PromptServer.instance.routes.post("/easy-media/face-beauty/prepare")
+async def prepare_face_beauty(request: web.Request) -> web.Response:
+    from .utils.face_beautify import load_beauty_source, detect_face, beauty_preview, parse_beauty_preset
+
+    try:
+        body = await request.json()
+        settings = parse_beauty_preset(body)
+        if not settings["source"]:
+            raise ValueError("Select an image first.")
+
+        def prepare() -> dict:
+            frame = load_beauty_source(settings["source"])[0]
+            return beauty_preview(frame, detect_face(frame))
+
+        # Async preparation and synchronous node execution use the same downloader.
+        await download_model("face-landmarker")
+        return web.json_response(await asyncio.to_thread(prepare))
+    except MissingEasyMediaModelError as error:
+        return web.json_response({"error": str(error), "model": model_payload(error.model)}, status=409)
+    except (ValueError, TypeError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except Exception as error:
+        traceback.print_exc()
+        return web.json_response({"error": str(error)}, status=500)
+
+
+@PromptServer.instance.routes.get("/easy-media/tela/status")
+async def tela_status(request: web.Request) -> web.Response:
+    from .utils.tela_sdk.control import status
+
+    try:
+        return web.json_response(await asyncio.to_thread(status), headers={"Cache-Control": "no-store"})
+    except (ValueError, OSError, RuntimeError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+
+@PromptServer.instance.routes.post("/easy-media/tela/control")
+async def tela_control(request: web.Request) -> web.Response:
+    from .utils.tela_sdk.control import control
+
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("Tela 参数无效")
+        result = await asyncio.to_thread(control, data.get("action"), data)
+        return web.json_response(result)
+    except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)

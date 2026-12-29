@@ -6,8 +6,12 @@ import base64
 import io
 import math
 import queue
+import sys
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
+from copy import copy
+from inspect import signature
 from typing import Any
 
 import torch
@@ -17,6 +21,112 @@ from PIL import Image, ImageOps
 SAMPLING_PREVIEW_EVENT = "easy_media.sampling_preview"
 SAMPLING_PREVIEW_MAX_RESOLUTION = 640
 SAMPLING_PREVIEW_QUALITY = 80
+
+
+class PreviewTAE:
+    """Decode sampler latents without loading the full VAE during sampling."""
+
+    def __init__(self, model: torch.nn.Module, temporal: bool) -> None:
+        from comfy import model_management as mm
+
+        self.device = mm.vae_device()
+        self.dtype = mm.vae_dtype(self.device, [torch.float16, torch.bfloat16, torch.float32])
+        self.model = model.eval().requires_grad_(False).to(device=self.device, dtype=self.dtype)
+        self.decodes_prefix = temporal
+
+    @torch.inference_mode()
+    def decode_video(self, video: torch.Tensor, frame_indices: list[int] | None = None) -> torch.Tensor:
+        indices = frame_indices if frame_indices is not None else list(range(video.shape[2]))
+        if self.decodes_prefix:
+            # Temporal decoders share state. Decode a bounded prefix for step previews.
+            count = len(indices)
+            if getattr(self.model, "is_h3", False) and count < video.shape[2] and count > 1:
+                # H3 accepts 5k+2 tokens (or a single frame).
+                count = min(video.shape[2], 2 + 5 * math.ceil((count - 2) / 5))
+            frames = self.model.decode(video[:1, :, :count].to(self.device, self.dtype))
+            return frames[0].movedim(0, 1).float().cpu()
+        return torch.stack([
+            self.model(video[:1, :, index].to(self.device, self.dtype))[0]
+            .clamp(0, 1).mul(255).round().to(device="cpu", dtype=torch.uint8)
+            for index in indices
+        ])
+
+    @torch.inference_mode()
+    def decode(self, latent: torch.Tensor) -> torch.Tensor:
+        samples = latent.to(self.device, self.dtype)
+        if self.decodes_prefix:
+            frames = self.model.decode(samples.unsqueeze(2))[:, :, 0]
+        else:
+            frames = self.model(samples)
+        return frames.float().movedim(1, -1)
+
+
+def _flat_tae_decoder(weights: dict[str, torch.Tensor]) -> torch.nn.Module:
+    from comfy.taesd.taesd import Block, Clamp, conv
+
+    # H3's spatial decoder can be wider and have more upsampling stages than TAESD.
+    indices = {int(key.split(".", 1)[0]) for key in weights}
+    if "1.weight" not in weights or max(indices) > 128:
+        raise ValueError("Expected a TAE decoder checkpoint")
+    layers = [Clamp()]
+    for index in range(1, max(indices) + 1):
+        prefix = f"{index}."
+        if index not in indices:
+            layer = torch.nn.ReLU() if index == 2 else torch.nn.Upsample(scale_factor=2)
+        elif prefix + "conv.0.weight" in weights:
+            out_channels, in_channels = weights[prefix + "conv.0.weight"].shape[:2]
+            options = {"use_midblock_gn": True} if prefix + "pool.0.weight" in weights else {}
+            layer = Block(in_channels, out_channels, **options)
+        else:
+            out_channels, in_channels = weights[prefix + "weight"].shape[:2]
+            layer = conv(in_channels, out_channels, bias=prefix + "bias" in weights)
+        layers.append(layer)
+    decoder = torch.nn.Sequential(*layers)
+    decoder.load_state_dict(weights)
+    return decoder
+
+
+def load_preview_tae(filename: str) -> PreviewTAE:
+    import folder_paths
+    from comfy.utils import load_torch_file
+
+    path = folder_paths.get_full_path_or_raise("vae_approx", filename)
+    try:
+        state = load_torch_file(path, safe_load=True)
+        if "decoder.22.bias" in state and "decoder.1.weight" in state:
+            from comfy.taesd.taehv import TAEHV
+
+            model = TAEHV(latent_channels=state["decoder.1.weight"].shape[1])
+            model.decoder.load_state_dict({
+                key.removeprefix("decoder."): value for key, value in state.items() if key.startswith("decoder.")
+            })
+            del model.encoder
+            return PreviewTAE(model, temporal=True)
+        for prefix in ("taesd_decoder.", "decoder."):
+            if prefix + "1.weight" in state:
+                state = {k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)}
+                break
+        return PreviewTAE(_flat_tae_decoder(state), temporal=False)
+    except (KeyError, ValueError, RuntimeError, TypeError, OSError) as error:
+        raise ValueError(f"Cannot load preview TAE '{filename}': {error}") from error
+
+
+def load_kj_tiny_preview_vae(filename: str, preview_node: type | None) -> Any:
+    """Recover an explicitly selected checkpoint that the FastUse loader couldn't open."""
+    if preview_node is None:
+        return None
+    module = sys.modules.get(preview_node.__module__)
+    loader = getattr(module, "load_tiny_vae_decoder", None)
+    if loader is None:
+        return None
+
+    try:
+        if "max_res" in signature(loader).parameters:
+            return loader(filename, max_res=SAMPLING_PREVIEW_MAX_RESOLUTION)
+        return loader(filename)
+    except Exception as error:  # Preview checkpoints are optional.
+        print(f"[EasyMedia] Sampling preview VAE '{filename}' unavailable: {error}", flush=True)
+        return None
 
 
 class _AsyncPreviewEncoder:
@@ -156,21 +266,64 @@ def decode_preview_frames(
     requested_frames: int,
 ) -> list[Image.Image]:
     """Decode evenly spaced video frames from channel-first or channel-last output."""
-    video = _video_stream(latent)
-    if not isinstance(video, torch.Tensor):
-        return []
+    pixels = _decode_preview_pixels(preview_vae, _video_stream(latent), requested_frames)
+    return [] if pixels is None else _preview_images(pixels, requested_frames)
 
-    requested = max(1, int(requested_frames))
-    used_video_decoder = hasattr(preview_vae, "decode_video") and video.ndim == 5
-    if used_video_decoder:
-        decoded = preview_vae.decode_video(
-            video,
-            frame_indices=_even_indices(int(video.shape[2]), requested),
+
+def decode_proxy_video_frames(
+    preview_vae: Any,
+    latent: Any,
+    expected_frames: int,
+) -> torch.Tensor | None:
+    """Decode full-clip proxy frames via TAE into float32 [T, H, W, C] in [0, 1].
+
+    Preserves uint8 (0..255) vs float (0..1) scaling during resampling so uint8
+    tiny VAE outputs never clip to white. Returns None when the preview decoder
+    is unavailable or returns an incompatible tensor.
+    """
+    if preview_vae is None:
+        return None
+    target_frames = max(1, int(expected_frames))
+    raw_samples = latent.get("samples") if isinstance(latent, dict) else latent
+    video = _video_stream(raw_samples)
+    if not isinstance(video, torch.Tensor):
+        return None
+    try:
+        pixels = _decode_preview_pixels(preview_vae, video, target_frames)
+    except Exception as error:
+        print(f"[EasyMedia] Joint proxy TAE decode failed: {error}", flush=True)  # noqa: T201
+        return None
+    if pixels is None or pixels.ndim != 4 or pixels.shape[0] == 0:
+        return None
+    resampled = _resample_pixels(pixels, target_frames)
+    stacked = torch.stack(resampled, dim=0)
+    if stacked.dtype == torch.uint8:
+        output = stacked.to(torch.float32).div_(255.0)
+    else:
+        output = torch.nan_to_num(stacked.to(torch.float32), nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
+    if output.shape[-1] == 1:
+        output = output.repeat(1, 1, 1, 3)
+    elif output.shape[-1] == 4:
+        output = output[..., :3]
+    return output.contiguous()
+
+
+def _decode_preview_pixels(
+    preview_vae: Any, video: Any, requested_frames: int,
+) -> torch.Tensor | None:
+    if not isinstance(video, torch.Tensor):
+        return None
+
+    decode_video = getattr(preview_vae, "decode_video", None)
+    if video.ndim == 5 and callable(decode_video):
+        decoded = decode_video(
+            video[:1] if video.shape[0] > 1 else video,
+            frame_indices=_even_indices(int(video.shape[2]), requested_frames),
         )
     else:
         decoded = preview_vae.decode(video)
     if not isinstance(decoded, torch.Tensor):
-        return []
+        return None
 
     decoded = decoded.detach().to(device="cpu")
     if decoded.ndim == 5:
@@ -184,21 +337,49 @@ def decode_preview_frames(
         elif decoded.shape[2] in (1, 3, 4):
             pixels_5d = decoded.movedim(2, -1)
         else:
-            return []
+            return None
         decoded = pixels_5d.reshape(-1, *pixels_5d.shape[-3:])
     if decoded.ndim != 4 or decoded.shape[0] == 0:
-        return []
+        return None
     if decoded.shape[-1] in (1, 3, 4):
-        pixels = decoded
-    elif decoded.shape[1] in (1, 3, 4):
-        pixels = decoded.movedim(1, -1)
-    else:
-        return []
+        return decoded
+    if decoded.shape[1] in (1, 3, 4):
+        return decoded.movedim(1, -1)
+    return None
 
+
+def _resize_preview_pixels(pixels: torch.Tensor, max_resolution: int) -> torch.Tensor:
+    height, width, channels = pixels.shape[1:]
+    longest = max(height, width)
+    if longest <= max_resolution:
+        return pixels
+
+    size = (
+        max(1, round(height * max_resolution / longest)),
+        max(1, round(width * max_resolution / longest)),
+    )
+    # Bound the temporary float32 batch at high resolutions.
+    batch_size = max(1, (32 * 1024 * 1024) // (height * width * channels * 4))
+    resized = []
+    for batch in pixels.split(batch_size):
+        batch = torch.nn.functional.interpolate(
+            batch.movedim(-1, 1).to(torch.float32),
+            size=size,
+            mode="bilinear",
+            antialias=True,
+            align_corners=False,
+        ).movedim(1, -1)
+        if pixels.dtype == torch.uint8:
+            batch = batch.round().clamp_(0, 255).to(torch.uint8)
+        resized.append(batch)
+    return torch.cat(resized)
+
+
+def _preview_images(pixels: torch.Tensor, requested_frames: int) -> list[Image.Image]:
     # A temporal decoder may emit more pixel frames than requested, while a
     # spatial decoder may emit fewer. Resample both cases onto one smooth timeline.
     frames: list[Image.Image] = []
-    for frame in _resample_pixels(pixels, requested):
+    for frame in _resample_pixels(pixels, requested_frames):
         if frame.dtype != torch.uint8:
             frame = frame.to(torch.float32)
             frame = torch.nan_to_num(frame, nan=0.0, posinf=1.0, neginf=0.0)
@@ -274,7 +455,7 @@ def encode_preview_frames(
 
 
 def send_preview(
-    frames: list[Image.Image],
+    frames: list[Image.Image] | torch.Tensor,
     *,
     node_id: Any,
     fps: float,
@@ -285,11 +466,15 @@ def send_preview(
     client_id: str | None,
     prompt_id: str | None,
     display_node_id: Any | None = None,
+    requested_frames: int | None = None,
 ) -> None:
     """Send one sampling-preview update to the current ComfyUI client."""
     if node_id in (None, "") or client_id in (None, ""):
         return
     try:
+        if isinstance(frames, torch.Tensor):
+            pixels = _resize_preview_pixels(frames, SAMPLING_PREVIEW_MAX_RESOLUTION)
+            frames = _preview_images(pixels, requested_frames or len(pixels))
         encoded_frames = encode_preview_frames(frames)
         if not encoded_frames:
             return
@@ -321,17 +506,7 @@ def send_preview(
         print(f"[EasyMedia] Sampling preview unavailable: {error}", flush=True)  # noqa: T201
 
 
-def create_preview_callback(
-    model: Any,
-    preview_vae: Any,
-    *,
-    node_id: Any,
-    requested_frames: int,
-    fps: float,
-    segment_index: int,
-    sampling_pass: str,
-) -> Callable[[int, Any, Any, int], None]:
-    """Build a sampler callback that decodes x0 without affecting sampling output."""
+def _preview_context(node_id: Any) -> tuple[str | None, str | None, Any]:
     try:
         from comfy_execution.utils import get_executing_context
         from server import PromptServer
@@ -345,18 +520,83 @@ def create_preview_callback(
         client_id = None
         prompt_id = None
         display_node_id = node_id
+    return client_id, prompt_id, display_node_id
+
+
+def create_tela_preview_callback(
+    node_id: str, segment_index: int,
+) -> Callable[[bytes, int, int], None] | None:
+    """Route Tela's latest PNG to the parent project without a local VAE."""
+    client_id, prompt_id, _ = _preview_context(node_id)
+    if not client_id or not node_id:
+        return None
+
+    def publish(png: bytes, step: int, steps: int) -> None:
+        with Image.open(io.BytesIO(png), formats=["PNG"]) as frame:
+            if max(frame.size) > SAMPLING_PREVIEW_MAX_RESOLUTION:
+                raise ValueError("Oversized Tela preview")
+            frame.load()
+            send_preview(
+                [frame], node_id=node_id, fps=0, step=step, total=steps,
+                segment_index=segment_index, sampling_pass="tela",
+                client_id=client_id, prompt_id=prompt_id,
+            )
+
+    return publish
+
+
+def create_preview_callback(
+    model: Any,
+    preview_vae: Any,
+    *,
+    node_id: Any,
+    requested_frames: int,
+    fps: float,
+    segment_index: int,
+    sampling_pass: str,
+) -> Callable[[int, Any, Any, int], None]:
+    """Build a sampler callback that decodes x0 without affecting sampling output."""
+    client_id, prompt_id, display_node_id = _preview_context(node_id)
+    base_model = model.model
+    compile_preview = getattr(getattr(base_model, "latent_format", None), "compile_preview", False)
+    malloc_graph_scope = None
+    if compile_preview and callable(getattr(preview_vae, "decode_video", None)):
+        try:
+            from comfy import model_prefetch
+
+            malloc_graph_scope = getattr(model_prefetch, "malloc_graph_scope", None)
+        except ImportError:
+            pass  # Older ComfyUI versions don't have the allocation graph.
+
+    # The same decoder can be cached by the loader or used by other preview nodes.
+    if hasattr(preview_vae, "max_res"):
+        preview_vae = copy(preview_vae)
+        preview_vae.max_res = SAMPLING_PREVIEW_MAX_RESOLUTION
 
     def callback(step: int, x0: Any, _state: Any, total: int) -> None:
         try:
             if client_id in (None, ""):
                 return
-            latent_shapes = getattr(model.model, "latent_shapes", None)
-            video = _video_stream(x0, latent_shapes)
-            processed = model.model.process_latent_out(video.cpu())
-            frames = decode_preview_frames(preview_vae, processed, requested_frames)
+            video = _video_stream(x0, getattr(base_model, "latent_shapes", None))
+            if not isinstance(video, torch.Tensor):
+                return
+            tiny_video = video.ndim == 5 and callable(getattr(preview_vae, "decode_video", None))
+            if not tiny_video:
+                video = base_model.process_latent_out(video)
+            scope = (
+                malloc_graph_scope(video.device)
+                if tiny_video and malloc_graph_scope is not None and video.is_cuda
+                else nullcontext()
+            )
+            # Tiny VAE consumes sampler latents directly. Keep GPU work on the sampler
+            # thread and hand only decoded CPU pixels to the encoder.
+            with scope:
+                pixels = _decode_preview_pixels(preview_vae, video, requested_frames)
+            if pixels is None:
+                return
             _PREVIEW_ENCODER.submit(
                 send_preview,
-                frames,
+                pixels,
                 node_id=node_id,
                 fps=fps,
                 step=step,
@@ -366,6 +606,7 @@ def create_preview_callback(
                 client_id=client_id,
                 prompt_id=prompt_id,
                 display_node_id=display_node_id,
+                requested_frames=requested_frames,
             )
         except Exception as error:  # Preview decoding must never abort sampling.
             print(f"[EasyMedia] Sampling preview decode failed: {error}", flush=True)  # noqa: T201

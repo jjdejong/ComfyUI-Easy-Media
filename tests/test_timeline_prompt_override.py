@@ -86,7 +86,8 @@ def _load_basic_module(monkeypatch):
     comfy_api.latest = latest
 
     utils = types.ModuleType("easy_media.utils")
-    utils.__path__ = []
+    utils.__path__ = [str(Path(__file__).resolve().parents[1] / "utils")]
+    utils.unload_comfyui_models = lambda: None
     utils.FFMPEG_RESIZE_METHODS = frozenset()
     utils.audio_db_to_gain = lambda value: value
     utils.audio_is_muted = lambda value: False
@@ -114,6 +115,7 @@ def _load_basic_module(monkeypatch):
     utils.multitrack_slot_media_types = lambda *args, **kwargs: set()
     utils.multitrack_task_images_with_shared = lambda images, shared: images
     utils.resize_video_with_ffmpeg = lambda *args, **kwargs: None
+    utils.render_single_video_segment_with_ffmpeg = lambda *args, **kwargs: None
     utils.resolve_video_path = lambda *args, **kwargs: None
     utils.silence = lambda *args, **kwargs: None
     utils.split_list_outputs = lambda values, output_count=10: (
@@ -127,6 +129,8 @@ def _load_basic_module(monkeypatch):
     utils.video_data_uris = lambda values: []
     utils.video_frame_data_uris = lambda values, **kwargs: []
     utils.LLAMACPP_MODEL = "llama.cpp (本地)"
+    utils.OPENAI_COMPATIBLE_MODEL = "openai_compatible (local)"
+    utils.OPENAI_LOCAL_DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
     utils.MINIMAX_MODEL = "h3-context-ir (海螺官方)"
     utils.PROMPT_ENHANCER_MODELS = [utils.MINIMAX_MODEL]
     utils.PROMPT_ENHANCER_MAX_TOKENS = {}
@@ -151,6 +155,7 @@ def _load_basic_module(monkeypatch):
     for name in prompt_override.__all__:
         setattr(utils, name, getattr(prompt_override, name))
 
+    monkeypatch.setitem(sys.modules, "nodes", types.ModuleType("nodes"))
     monkeypatch.setitem(sys.modules, "comfy_api", comfy_api)
     monkeypatch.setitem(sys.modules, "comfy_api.latest", latest)
     comfy = types.ModuleType("comfy")

@@ -173,6 +173,17 @@ def test_compact_project_tasks_keep_only_modes_and_index():
     )
 
 
+@pytest.mark.parametrize("mode", ["context", "context_drift"])
+def test_joint_context_enables_previous_generated_task_without_mutating_input(mode):
+    info = _tracks_info()
+    first, second = info["tracks"][0]["segments"]
+    second["content"].update(continuity_mode=mode, joint_decode=True)
+    assert all(item["joint_decode"] for item in compact_h3_task_segments(info))
+    assert not first["content"].get("joint_decode")
+    first["content"]["task_mode"] = "passthrough"
+    assert "joint_decode" not in compact_h3_task_segments(info)[0]
+
+
 def test_compact_project_tasks_migrate_context_swap_mode():
     info = _tracks_info()
     info["tracks"][0]["segments"][1]["content"]["continuity_mode"] = (
@@ -322,8 +333,43 @@ def test_first_pass_checkpoint_requires_marker_and_existing_context_latent(tmp_p
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     assert has_h3_first_pass_checkpoint("demo", 0, tmp_path) is True
-    context_latent.unlink()
+    assert not has_h3_first_pass_checkpoint("demo", 0, tmp_path, require_full_span=True)
+    manifest["segments"]["0"]["generations"]["1"]["first_pass_full_span"] = True
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert has_h3_first_pass_checkpoint("demo", 0, tmp_path, require_full_span=True)
+    window_settings = {"continuation_percent": 70, "context_overlap": 39}
+    assert not has_h3_first_pass_checkpoint("demo", 0, tmp_path, window_settings=window_settings)
+    manifest["segments"]["0"]["generations"]["1"]["window_settings"] = window_settings
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert has_h3_first_pass_checkpoint("demo", 0, tmp_path, window_settings=window_settings)
+    assert not has_h3_first_pass_checkpoint(
+        "demo", 0, tmp_path, window_settings={**window_settings, "continuation_percent": 0},
+    )
+    assert has_h3_first_pass_checkpoint("demo", 0, tmp_path, geiru_drop=True) is False
+    manifest["segments"]["0"]["generations"]["1"]["geiru_drop"] = True
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert has_h3_first_pass_checkpoint("demo", 0, tmp_path, geiru_drop=True) is True
+    assert has_h3_first_pass_checkpoint(
+        "demo", 0, tmp_path, geiru_drop=True, geiru_context_frames=5,
+    ) is False
+    manifest["segments"]["0"]["generations"]["1"]["geiru_context_frames"] = 5
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert has_h3_first_pass_checkpoint(
+        "demo", 0, tmp_path, geiru_drop=True, geiru_context_frames=5,
+    ) is True
+    assert has_h3_first_pass_checkpoint(
+        "demo", 0, tmp_path, geiru_drop=True, geiru_context_frames=22,
+    ) is False
+    manifest["segments"]["0"]["generations"]["1"]["geiru_context_frames"] = 22
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert has_h3_first_pass_checkpoint(
+        "demo", 0, tmp_path, geiru_drop=True, geiru_context_frames=22,
+    ) is True
     assert has_h3_first_pass_checkpoint("demo", 0, tmp_path) is False
+    context_latent.unlink()
+    assert has_h3_first_pass_checkpoint(
+        "demo", 0, tmp_path, geiru_drop=True, geiru_context_frames=22,
+    ) is False
 
 
 def test_context_latent_availability_checks_active_high_and_exact_low(tmp_path):
@@ -360,6 +406,16 @@ def test_context_latent_availability_checks_active_high_and_exact_low(tmp_path):
 
     high.unlink()
     assert not has_h3_context_latent("demo", 0, output_directory=tmp_path)
+
+    generation = manifest["segments"]["0"]["generations"]["1"]
+    generation.update(sampling_pass="first", first_pass_full_span=True)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert has_h3_context_latent("demo", 0, output_directory=tmp_path)
+    assert not has_h3_first_pass_checkpoint("demo", 0, tmp_path)
+    high.write_bytes(b"checkpoint")
+    low.unlink()
+    assert not has_h3_context_latent("demo", 0, output_directory=tmp_path)
+    assert has_h3_first_pass_checkpoint("demo", 0, tmp_path)
 
 
 def test_delete_project_removes_the_entire_named_project_directory(tmp_path):
@@ -544,6 +600,28 @@ def test_delete_video_saves_remaining_generation_and_preserves_other_segments(mo
     assert (project_dir / "video_0_2.mp4").read_bytes() == b"remaining"
     assert result["clips"][0]["file_name"] == "video_0_2.mp4"
     assert result == load_h3_project_data("demo")
+
+
+def test_delete_window_video_prefers_a_generation_with_the_current_layout(monkeypatch, tmp_path):
+    project_dir = _write_render_project(tmp_path)
+    monkeypatch.setattr("utils.h3_project.folder_paths.get_output_directory", lambda: str(tmp_path))
+    monkeypatch.setattr("utils.video.ffprobe_info", lambda _path: {"frame_count": 240})
+    manifest_path = project_dir / "project.json"
+    manifest = json.loads(manifest_path.read_text())
+    window_members = [["first", 0, 120], ["second", 120, 240]]
+    manifest["task_segments"][0]["window_members"] = window_members
+    versions = manifest["segments"]["0"]["generations"]
+    versions["1"]["window_members"] = window_members
+    versions["2"] = {"video": "video_0_2.mp4", "updated_at": 2}
+    versions["3"] = {"video": "video_0_3.mp4", "updated_at": 1, "window_members": window_members}
+    for version in (2, 3):
+        (project_dir / f"video_0_{version}.mp4").write_bytes(b"older generation")
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = delete_h3_project_video("demo", 0, "easy_media/projects/demo/video_0_1.mp4")
+
+    assert json.loads(manifest_path.read_text())["segments"]["0"]["active_generation"] == 3
+    assert result["clips"][0]["file_name"] == "video_0_3.mp4"
 
 
 def test_select_video_makes_its_generation_supply_the_context_latent(
@@ -765,7 +843,7 @@ def test_compose_h3_project_video_uses_selected_file_for_same_index(monkeypatch,
     manifest["segments"]["0"]["updated_at"] = 100.0
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr("utils.h3_project.folder_paths.get_output_directory", lambda: str(tmp_path))
-    monkeypatch.setattr("utils.video.ffprobe_info", lambda _path: {"frame_count": 120})
+    monkeypatch.setattr("utils.video.ffprobe_info", lambda path: {"frame_count": 196 if Path(path) == alternate else 120})
     captured = {}
 
     def fake_merge(segments, total_length, frame_rate, width, height):
@@ -781,9 +859,11 @@ def test_compose_h3_project_video_uses_selected_file_for_same_index(monkeypatch,
             "updated_at": 100.0,
             "source_start_frame": 0,
             "source_end_frame": 120,
+            "source_frame_count": 120,
         }],
     })
 
+    assert captured["segments"][0]["end_frame"] == 196
     assert captured["segments"][0]["source"] == str(alternate)
     assert captured["segments"][0]["audio_locked"] is True
     assert captured["segments"][0]["audio_source"] == str(alternate_audio)
@@ -1011,3 +1091,73 @@ def test_audio_only_project_combine_reports_unsupported_mode(monkeypatch, tmp_pa
 
     assert (project_dir / "project.json").read_bytes() == original_manifest
     assert not list(project_dir.glob("*.mp4"))
+
+
+def test_h3_context_overlap_and_joint_decode_validation_and_snapshot():
+    from utils.h3_project import (
+        H3_CONTEXT_OVERLAP_OPTIONS,
+        h3_context_overlap_frames,
+        h3_joint_decode_enabled,
+    )
+
+    assert H3_CONTEXT_OVERLAP_OPTIONS == (5, 22, 39, 56, 73, 90)
+    assert h3_context_overlap_frames(None) == 22
+    assert h3_context_overlap_frames({}) == 22
+    for value in H3_CONTEXT_OVERLAP_OPTIONS:
+        assert h3_context_overlap_frames({"context_overlap_frames": value}) == value
+    for invalid in (1, 21, 30, 107, True, "39", 22.0):
+        with pytest.raises(ValueError, match="context_overlap_frames"):
+            h3_context_overlap_frames({"context_overlap_frames": invalid})
+
+    assert h3_joint_decode_enabled(None) is False
+    assert h3_joint_decode_enabled({}) is False
+    assert h3_joint_decode_enabled({"joint_decode": True}) is True
+    with pytest.raises(ValueError, match="joint_decode"):
+        h3_joint_decode_enabled({"joint_decode": "yes"})
+
+    info = _tracks_info()
+    # First segment (shot) keeps joint_decode as chain root but never applies context_overlap_frames
+    info["tracks"][0]["segments"][0]["content"].update(
+        context_overlap_frames=39,
+        joint_decode=True,
+    )
+    info["tracks"][0]["segments"][1]["content"].update(
+        context_overlap_frames=56,
+        joint_decode=True,
+    )
+    compact = compact_h3_task_segments(info)
+    assert "context_overlap_frames" not in compact[0]
+    assert compact[0]["joint_decode"] is True
+    assert compact[1]["context_overlap_frames"] == 56
+    assert compact[1]["joint_decode"] is True
+
+
+def test_merge_selected_longer_version_real_ffmpeg(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+
+    from utils import video
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required")
+    directory = _write_render_project(tmp_path)
+    monkeypatch.setattr("utils.h3_project.folder_paths.get_output_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(video.folder_paths, "get_temp_directory", lambda: str(tmp_path), raising=False)
+    manifest_path = directory / "project.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(width=64, height=64, task_segments=[])
+    versions = manifest["segments"]["0"]["generations"]
+    versions["1"].pop("locked_audio")
+    versions["2"] = {"video": "video_0_2.mp4"}
+    manifest_path.write_text(json.dumps(manifest))
+    for name, count in (("video_0_1", 8), ("video_0_2", 31), ("video_1_1", 12)):
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=24",
+            "-frames:v", str(count), "-c:v", "mpeg4", str(directory / f"{name}.mp4"),
+        ], check=True)
+    data = load_h3_project_data("demo")
+    clip = data["clips"][0]
+    assert clip["source_end_frame"] == 8
+    clip["file_path"] = (directory / "video_0_2.mp4").relative_to(tmp_path).as_posix()
+    output = compose_h3_project_video("demo", data)
+    assert video.ffprobe_info(str(output))["frame_count"] == 43
